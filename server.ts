@@ -18,6 +18,7 @@ import type {
   LogEntry,
   LogLevel,
   NotebookRunState,
+  RunHistoryEntry,
   RuntimeSession,
   RuntimeSpecs,
   TelemetryPoint,
@@ -261,13 +262,43 @@ const bridgeInfo: BridgeInfo = {
   checkedAt: new Date().toISOString(),
 };
 
+const MAX_RUN_HISTORY = 100;
 const runtimes = new Map<string, RuntimeSession>();
 const telemetryHistory = new Map<string, TelemetryPoint[]>();
 const runs = new Map<string, NotebookRunState>();
+const runHistory: RunHistoryEntry[] = [];
 const activeExecutions = new Map<string, ActiveExecutionHandle>();
 const logs: LogEntry[] = [];
 const sseClients = new Set<Response>();
 let pollingTelemetry = false;
+
+function recordRunHistory(entry: RunHistoryEntry): void {
+  const existingIdx = runHistory.findIndex((r) => r.runId === entry.runId);
+  if (existingIdx >= 0) {
+    runHistory[existingIdx] = { ...entry };
+  } else {
+    runHistory.unshift({ ...entry });
+    if (runHistory.length > MAX_RUN_HISTORY) {
+      runHistory.length = MAX_RUN_HISTORY;
+    }
+  }
+  broadcastEvent('run_history', { ...entry });
+}
+
+function finalizeRunningHistoryForNotebook(
+  notebookId: string,
+  status: RunHistoryEntry['status'],
+  exitCode: number | null = null,
+  errorMessage: string | null = null
+): void {
+  const entry = runHistory.find((r) => r.notebookId === notebookId && r.status === 'running');
+  if (!entry) return;
+  entry.status = status;
+  entry.endedAt = new Date().toISOString();
+  entry.exitCode = exitCode;
+  entry.errorMessage = errorMessage;
+  broadcastEvent('run_history', { ...entry });
+}
 
 function appendLog(
   level: LogLevel,
@@ -321,6 +352,7 @@ function getFullState(): ColabStatePayload {
     bridge: { ...bridgeInfo },
     runtimes: Array.from(runtimes.values()),
     runs: runsObj,
+    runHistory: runHistory.map((r) => ({ ...r })),
     telemetryHistory: historyObj,
     logs: [...logs],
   };
@@ -488,13 +520,12 @@ async function syncRealColabSessions(): Promise<RuntimeSession[]> {
       }
     }
 
-    // Mark sessions no longer present in `colab sessions` as stopped
-    for (const rt of runtimes.values()) {
-      if (rt.status !== 'stopped' && rt.status !== 'provisioning' && !discoveredNames.has(rt.name)) {
-        rt.status = 'stopped';
-        rt.activeNotebookId = null;
-        rt.activeNotebookName = null;
-        broadcastEvent('runtime', rt);
+    // Remove sessions no longer present in `colab sessions`
+    for (const rt of Array.from(runtimes.values())) {
+      if (rt.status !== 'provisioning' && !discoveredNames.has(rt.name)) {
+        runtimes.delete(rt.id);
+        telemetryHistory.delete(rt.id);
+        broadcastEvent('runtime_deleted', { id: rt.id });
       }
     }
   } catch (err) {
@@ -781,6 +812,33 @@ function validateEnvMap(raw: unknown): Record<string, string> {
       throw new Error(`Environment variable "${key}" exceeds maximum length.`);
     }
     validated[key] = val;
+  }
+  return validated;
+}
+
+const PACKAGE_SPEC_REGEX = /^[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~]{0,99}$/;
+
+function validatePackageList(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Packages must be an array of package names.');
+  }
+  if (raw.length > 25) {
+    throw new Error('Maximum of 25 packages allowed per notebook run.');
+  }
+  const validated: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const pkg = item.trim();
+    if (!pkg) continue;
+    if (!PACKAGE_SPEC_REGEX.test(pkg) || pkg.startsWith('-')) {
+      throw new Error(`Invalid package specifier: "${pkg}".`);
+    }
+    if (!seen.has(pkg)) {
+      seen.add(pkg);
+      validated.push(pkg);
+    }
   }
   return validated;
 }
@@ -1722,15 +1780,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
   });
 
-  // Terminate Real Runtime via google-colab-cli (`colab stop`)
-  app.delete('/api/colab/runtimes/:id', async (req: Request, res: Response) => {
-    const id = req.params.id;
-    const session = runtimes.get(id);
-    if (!session) {
-      res.status(404).json({ error: 'Runtime not found.' });
-      return;
-    }
-
+  async function disconnectAndDeleteRuntime(session: RuntimeSession): Promise<void> {
     if (session.activeNotebookId) {
       const handle = activeExecutions.get(session.activeNotebookId);
       handle?.abort();
@@ -1739,6 +1789,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       if (run && run.status === 'running') {
         run.status = 'idle';
         broadcastEvent('run', run);
+        finalizeRunningHistoryForNotebook(session.activeNotebookId, 'idle');
       }
     }
 
@@ -1748,25 +1799,134 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     appendLog('cli', `$ ${cmdPreview}`, { runtimeId: session.id, runtimeName: session.name });
 
     try {
-      await execColabCli(['stop', '-s', session.name], 25000);
+      const { stdout } = await execColabCli(['stop', '-s', session.name], 25000);
+      if (stdout.trim()) {
+        appendLog('stdout', stdout.trim(), { runtimeId: session.id, runtimeName: session.name });
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'colab stop returned an error';
-      appendLog('error', msg, { runtimeId: session.id, runtimeName: session.name });
-      res.status(502).json({ error: msg });
-      return;
+      const msg = extractCliError(err, 'colab stop returned an error');
+      if (!/not found/i.test(msg)) {
+        appendLog('error', msg, { runtimeId: session.id, runtimeName: session.name });
+        throw new Error(msg);
+      }
     }
 
-    session.status = 'stopped';
-    session.activeNotebookId = null;
-    session.activeNotebookName = null;
-    session.latestTelemetry = null;
-    broadcastEvent('runtime', session);
-    appendLog('warning', `Runtime "${session.name}" stopped.`, {
+    runtimes.delete(session.id);
+    telemetryHistory.delete(session.id);
+    broadcastEvent('runtime_deleted', { id: session.id });
+    appendLog('warning', `Disconnected and deleted runtime "${session.name}".`, {
       runtimeId: session.id,
       runtimeName: session.name,
     });
+  }
 
-    res.json({ ok: true, runtime: session });
+  // Terminate, Disconnect & Delete Runtime via google-colab-cli (`colab stop`)
+  app.delete('/api/colab/runtimes/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const session = runtimes.get(id);
+    if (!session) {
+      res.status(404).json({ error: 'Runtime not found.' });
+      return;
+    }
+
+    try {
+      await disconnectAndDeleteRuntime(session);
+      res.json({ ok: true, deletedId: id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'colab stop returned an error';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Account Compute-Unit Usage via google-colab-cli (`colab usage`)
+  app.get('/api/colab/usage', async (_req: Request, res: Response) => {
+    if (bridgeInfo.mode !== 'cli') {
+      res.status(503).json({ error: 'Colab CLI is not connected.' });
+      return;
+    }
+    try {
+      const { stdout } = await execColabCli(['usage'], 15000);
+      res.json({ raw: stdout.trim(), fetchedAt: new Date().toISOString() });
+    } catch (err) {
+      const msg = extractCliError(err, 'Failed to fetch Colab compute-unit usage.');
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Restart Kernel on Live Runtime (`colab restart-kernel`)
+  app.post('/api/colab/runtimes/:id/restart-kernel', async (req: Request, res: Response) => {
+    if (!verifySameOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Forbidden request origin.' });
+      return;
+    }
+    const id = req.params.id;
+    const session = runtimes.get(id);
+    if (!session || session.status === 'stopped') {
+      res.status(404).json({ error: 'Active runtime not found.' });
+      return;
+    }
+    const cmdPreview = `colab restart-kernel -s ${session.name}`;
+    bridgeInfo.lastCommand = cmdPreview;
+    broadcastEvent('bridge', { ...bridgeInfo });
+    appendLog('cli', `$ ${cmdPreview}`, { runtimeId: session.id, runtimeName: session.name });
+
+    try {
+      const { stdout } = await execColabCli(['restart-kernel', '-s', session.name], 25000);
+      if (stdout.trim()) {
+        appendLog('stdout', stdout.trim(), { runtimeId: session.id, runtimeName: session.name });
+      }
+      if (session.activeNotebookId) {
+        const handle = activeExecutions.get(session.activeNotebookId);
+        handle?.abort();
+        activeExecutions.delete(session.activeNotebookId);
+        const run = runs.get(session.activeNotebookId);
+        if (run && run.status === 'running') {
+          run.status = 'idle';
+          broadcastEvent('run', run);
+          finalizeRunningHistoryForNotebook(session.activeNotebookId, 'idle');
+        }
+        session.activeNotebookId = null;
+        session.activeNotebookName = null;
+      }
+      session.status = 'ready';
+      broadcastEvent('runtime', session);
+      appendLog('info', `Restarted kernel for runtime "${session.name}".`, {
+        runtimeId: session.id,
+        runtimeName: session.name,
+      });
+      res.json({ ok: true, runtime: session });
+    } catch (err) {
+      const msg = extractCliError(err, 'Failed to restart kernel.');
+      appendLog('error', msg, { runtimeId: session.id, runtimeName: session.name });
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // List Files in Runtime (`colab ls`)
+  app.get('/api/colab/runtimes/:id/files', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const session = runtimes.get(id);
+    if (!session || session.status === 'stopped') {
+      res.status(404).json({ error: 'Active runtime not found.' });
+      return;
+    }
+    const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : 'content';
+    const safePath = rawPath.replace(/^\/+/, '') || 'content';
+    if (!/^[A-Za-z0-9._\-\/]{1,120}$/.test(safePath) || safePath.includes('..')) {
+      res.status(400).json({ error: 'Invalid remote path.' });
+      return;
+    }
+    try {
+      const { stdout } = await execColabCli(['ls', '-s', session.name, safePath], 20000);
+      const entries = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('[colab]'));
+      res.json({ path: safePath, entries });
+    } catch (err) {
+      const msg = extractCliError(err, 'Failed to list runtime files.');
+      res.status(502).json({ error: msg });
+    }
   });
 
   // Start Whole Notebook Execution via google-colab-cli (`colab exec`) with Per-Notebook Env
@@ -1784,6 +1944,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     const notebookId = typeof req.body?.notebookId === 'string' ? req.body.notebookId.trim() : '';
     const notebookName = typeof req.body?.notebookName === 'string' ? req.body.notebookName.trim() : '';
     const runtimeId = typeof req.body?.runtimeId === 'string' ? req.body.runtimeId.trim() : '';
+    const mountDrive = req.body?.mountDrive === true;
     const rawCells: string[] = Array.isArray(req.body?.cells)
       ? req.body.cells.filter((c: unknown): c is string => typeof c === 'string')
       : [];
@@ -1794,10 +1955,12 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
 
     let envVars: Record<string, string>;
+    let packages: string[];
     try {
       envVars = validateEnvMap(req.body?.env);
+      packages = validatePackageList(req.body?.packages);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid env variables.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid notebook options.' });
       return;
     }
 
@@ -1840,14 +2003,35 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
 
     const cells = rawCells.slice(0, 200);
+    const startedAt = new Date().toISOString();
     const runState: NotebookRunState = {
       notebookId,
       notebookName,
       runtimeId: session.id,
       status: 'running',
-      startedAt: new Date().toISOString(),
+      startedAt,
       currentCell: 1,
       totalCells: cells.length,
+    };
+
+    const envKeys = Object.keys(envVars);
+    const historyEntry: RunHistoryEntry = {
+      runId: crypto.randomUUID(),
+      notebookId,
+      notebookName,
+      runtimeId: session.id,
+      runtimeName: session.name,
+      accelerator: session.accelerator,
+      status: 'running',
+      startedAt,
+      endedAt: null,
+      currentCell: 1,
+      totalCells: cells.length,
+      envKeys,
+      packages,
+      mountDrive,
+      exitCode: null,
+      errorMessage: null,
     };
 
     runs.set(notebookId, runState);
@@ -1861,6 +2045,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     broadcastEvent('bridge', { ...bridgeInfo });
     broadcastEvent('runtime', session);
     broadcastEvent('run', runState);
+    recordRunHistory(historyEntry);
 
     appendLog('cli', `$ ${cmdPreview} -f "${notebookName}" (${cells.length} code cells)`, {
       runtimeId: session.id,
@@ -1869,7 +2054,6 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       notebookName,
     });
 
-    const envKeys = Object.keys(envVars);
     if (envKeys.length > 0) {
       // Log key names ONLY — never log secret env values
       appendLog('info', `Injected ${envKeys.length} env var(s): ${envKeys.join(', ')}`, {
@@ -1916,116 +2100,220 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       }
     };
 
-    const execArgs = ['exec', '-s', session.name, '-f', tmpNbPath, '--timeout', '0'];
-    for (const k of envKeys) {
-      execArgs.push('--env', `${k}=${envVars[k]}`);
-    }
-
     let aborted = false;
-    let sessionLost = false;
-    const { child } = spawnColabCli(execArgs);
+    let activeChild: ChildProcessWithoutNullStreams | null = null;
     const activeSession = session;
 
     activeExecutions.set(notebookId, {
       abort: () => {
         aborted = true;
-        child.kill('SIGTERM');
+        activeChild?.kill('SIGTERM');
       },
     });
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        if (line.includes('Saving notebook with outputs to') || line.includes("Parsing notebook '")) {
-          continue;
+    const runCliStep = (args: string[], label: string): Promise<{ code: number | null; sessionLost: boolean }> =>
+      new Promise((resolve, reject) => {
+        if (aborted) {
+          resolve({ code: null, sessionLost: false });
+          return;
         }
-        if (
-          (line.includes("[colab] Session '") && line.includes('not found.')) ||
-          line.includes('appears to be lost')
-        ) {
-          sessionLost = true;
-        }
-        const cellMatch = line.match(/\[colab\] Executing cell (\d+)\/(\d+)/);
-        if (cellMatch) {
-          runState.currentCell = Number(cellMatch[1]);
-          broadcastEvent('run', runState);
-        }
-        appendLog('stdout', line, {
-          runtimeId: activeSession.id,
-          runtimeName: activeSession.name,
-          notebookId,
-          notebookName,
-        });
-      }
-    });
+        let stepLost = false;
+        const { child } = spawnColabCli(args);
+        activeChild = child;
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        appendLog('error', line, {
-          runtimeId: activeSession.id,
-          runtimeName: activeSession.name,
-          notebookId,
-          notebookName,
+        child.stdout.on('data', (chunk: Buffer) => {
+          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+          for (const line of lines) {
+            if (line.includes('Saving notebook with outputs to') || line.includes("Parsing notebook '")) {
+              continue;
+            }
+            if (
+              (line.includes("[colab] Session '") && line.includes('not found.')) ||
+              line.includes('appears to be lost')
+            ) {
+              stepLost = true;
+            }
+            const cellMatch = line.match(/\[colab\] Executing cell (\d+)\/(\d+)/);
+            if (cellMatch) {
+              runState.currentCell = Number(cellMatch[1]);
+              historyEntry.currentCell = runState.currentCell;
+              broadcastEvent('run', runState);
+              recordRunHistory(historyEntry);
+            }
+            appendLog('stdout', line, {
+              runtimeId: activeSession.id,
+              runtimeName: activeSession.name,
+              notebookId,
+              notebookName,
+            });
+          }
         });
-      }
-    });
 
-    child.on('error', (err) => {
-      cleanupTmpNbDir();
-      activeExecutions.delete(notebookId);
-      runState.status = 'error';
-      if (activeSession.activeNotebookId === notebookId) {
-        activeSession.activeNotebookId = null;
-        activeSession.activeNotebookName = null;
-        if (activeSession.status !== 'stopped') activeSession.status = 'ready';
-        broadcastEvent('runtime', activeSession);
-      }
-      broadcastEvent('run', runState);
-      appendLog('error', err.message, {
-        runtimeId: activeSession.id,
-        runtimeName: activeSession.name,
-        notebookId,
-        notebookName,
+        child.stderr.on('data', (chunk: Buffer) => {
+          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+          for (const line of lines) {
+            appendLog('error', line, {
+              runtimeId: activeSession.id,
+              runtimeName: activeSession.name,
+              notebookId,
+              notebookName,
+            });
+          }
+        });
+
+        child.on('error', (err) => {
+          reject(new Error(`${label}: ${err.message}`));
+        });
+
+        child.on('close', (code) => {
+          if (activeChild === child) activeChild = null;
+          resolve({ code, sessionLost: stepLost });
+        });
       });
-    });
 
-    child.on('close', (code) => {
-      cleanupTmpNbDir();
-      activeExecutions.delete(notebookId);
-      if (activeSession.activeNotebookId === notebookId) {
-        activeSession.activeNotebookId = null;
-        activeSession.activeNotebookName = null;
-        if (sessionLost) {
-          activeSession.status = 'stopped';
-        } else if (activeSession.status !== 'stopped') {
-          activeSession.status = 'ready';
+    (async () => {
+      try {
+        if (mountDrive && !aborted) {
+          appendLog('cli', `$ colab drivemount -s ${activeSession.name} /content/drive`, {
+            runtimeId: activeSession.id,
+            runtimeName: activeSession.name,
+            notebookId,
+            notebookName,
+          });
+          const mountRes = await runCliStep(['drivemount', '-s', activeSession.name, '/content/drive'], 'drivemount');
+          if (mountRes.sessionLost) {
+            cleanupTmpNbDir();
+            activeExecutions.delete(notebookId);
+            runtimes.delete(activeSession.id);
+            telemetryHistory.delete(activeSession.id);
+            broadcastEvent('runtime_deleted', { id: activeSession.id });
+            if (!aborted) {
+              runState.status = 'error';
+              broadcastEvent('run', runState);
+              historyEntry.status = 'error';
+              historyEntry.endedAt = new Date().toISOString();
+              historyEntry.errorMessage = 'Runtime session was lost during Drive mount.';
+              recordRunHistory(historyEntry);
+            }
+            return;
+          }
         }
-        broadcastEvent('runtime', activeSession);
+
+        if (packages.length > 0 && !aborted) {
+          appendLog('cli', `$ colab install -s ${activeSession.name} ${packages.join(' ')}`, {
+            runtimeId: activeSession.id,
+            runtimeName: activeSession.name,
+            notebookId,
+            notebookName,
+          });
+          const installRes = await runCliStep(
+            ['install', '-s', activeSession.name, ...packages],
+            'pip install'
+          );
+          if (installRes.sessionLost) {
+            cleanupTmpNbDir();
+            activeExecutions.delete(notebookId);
+            runtimes.delete(activeSession.id);
+            telemetryHistory.delete(activeSession.id);
+            broadcastEvent('runtime_deleted', { id: activeSession.id });
+            if (!aborted) {
+              runState.status = 'error';
+              broadcastEvent('run', runState);
+              historyEntry.status = 'error';
+              historyEntry.endedAt = new Date().toISOString();
+              historyEntry.errorMessage = 'Runtime session was lost during package install.';
+              recordRunHistory(historyEntry);
+            }
+            return;
+          }
+          if (!aborted && installRes.code !== 0) {
+            throw new Error(`Package installation failed with exit code ${installRes.code ?? 'unknown'}.`);
+          }
+        }
+
+        if (aborted) {
+          cleanupTmpNbDir();
+          activeExecutions.delete(notebookId);
+          return;
+        }
+
+        const execArgs = ['exec', '-s', activeSession.name, '-f', tmpNbPath, '--timeout', '0'];
+        for (const k of envKeys) {
+          execArgs.push('--env', `${k}=${envVars[k]}`);
+        }
+
+        const execRes = await runCliStep(execArgs, 'colab exec');
+        cleanupTmpNbDir();
+        activeExecutions.delete(notebookId);
+
+        if (execRes.sessionLost) {
+          runtimes.delete(activeSession.id);
+          telemetryHistory.delete(activeSession.id);
+          broadcastEvent('runtime_deleted', { id: activeSession.id });
+        } else if (activeSession.activeNotebookId === notebookId && runtimes.has(activeSession.id)) {
+          activeSession.activeNotebookId = null;
+          activeSession.activeNotebookName = null;
+          if (activeSession.status !== 'stopped') {
+            activeSession.status = 'ready';
+          }
+          broadcastEvent('runtime', activeSession);
+        }
+
+        if (aborted) return;
+        runState.status = execRes.code === 0 ? 'completed' : 'error';
+        runState.currentCell = cells.length;
+        broadcastEvent('run', runState);
+        historyEntry.status = runState.status;
+        historyEntry.currentCell = cells.length;
+        historyEntry.endedAt = new Date().toISOString();
+        historyEntry.exitCode = execRes.code;
+        historyEntry.errorMessage =
+          execRes.code === 0 ? null : `Exited with code ${execRes.code ?? 'unknown'}`;
+        recordRunHistory(historyEntry);
+        appendLog(
+          execRes.code === 0 ? 'info' : 'error',
+          execRes.code === 0
+            ? `Finished "${notebookName}" (exit code 0).`
+            : `Notebook "${notebookName}" exited with code ${execRes.code ?? 'unknown'}.`,
+          {
+            runtimeId: activeSession.id,
+            runtimeName: activeSession.name,
+            notebookId,
+            notebookName,
+          }
+        );
+      } catch (err) {
+        cleanupTmpNbDir();
+        activeExecutions.delete(notebookId);
+        if (activeSession.activeNotebookId === notebookId && runtimes.has(activeSession.id)) {
+          activeSession.activeNotebookId = null;
+          activeSession.activeNotebookName = null;
+          if (activeSession.status !== 'stopped') activeSession.status = 'ready';
+          broadcastEvent('runtime', activeSession);
+        }
+        if (!aborted) {
+          const msg = err instanceof Error ? err.message : 'Notebook execution failed.';
+          runState.status = 'error';
+          broadcastEvent('run', runState);
+          historyEntry.status = 'error';
+          historyEntry.endedAt = new Date().toISOString();
+          historyEntry.errorMessage = msg;
+          recordRunHistory(historyEntry);
+          appendLog('error', msg, {
+            runtimeId: activeSession.id,
+            runtimeName: activeSession.name,
+            notebookId,
+            notebookName,
+          });
+        }
       }
-      if (aborted) return;
-      runState.status = code === 0 ? 'completed' : 'error';
-      runState.currentCell = cells.length;
-      broadcastEvent('run', runState);
-      appendLog(
-        code === 0 ? 'info' : 'error',
-        code === 0
-          ? `Finished "${notebookName}" (exit code 0).`
-          : `Notebook "${notebookName}" exited with code ${code ?? 'unknown'}.`,
-        {
-          runtimeId: activeSession.id,
-          runtimeName: activeSession.name,
-          notebookId,
-          notebookName,
-        }
-      );
-    });
+    })();
 
     res.json({ ok: true, run: runState, runtime: activeSession });
   });
 
-  // Stop Notebook Execution
-  app.post('/api/colab/notebooks/stop', (req: Request, res: Response) => {
+  // Stop Notebook Execution & Disconnect/Delete its Runtime
+  app.post('/api/colab/notebooks/stop', async (req: Request, res: Response) => {
     const notebookId = typeof req.body?.notebookId === 'string' ? req.body.notebookId.trim() : '';
     if (!notebookId) {
       res.status(400).json({ error: 'notebookId is required.' });
@@ -2037,18 +2325,11 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     activeExecutions.delete(notebookId);
 
     const run = runs.get(notebookId);
+    const session = run ? runtimes.get(run.runtimeId) : undefined;
     if (run) {
       run.status = 'idle';
-      const session = runtimes.get(run.runtimeId);
-      if (session && session.activeNotebookId === notebookId) {
-        session.activeNotebookId = null;
-        session.activeNotebookName = null;
-        if (session.status !== 'stopped') {
-          session.status = 'ready';
-        }
-        broadcastEvent('runtime', session);
-      }
       broadcastEvent('run', run);
+      finalizeRunningHistoryForNotebook(notebookId, 'idle');
       appendLog('warning', `Stopped execution of "${run.notebookName}".`, {
         runtimeId: run.runtimeId,
         runtimeName: session?.name ?? null,
@@ -2057,6 +2338,27 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       });
     }
 
+    if (session) {
+      try {
+        await disconnectAndDeleteRuntime(session);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to disconnect runtime.';
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+
+    res.json({ ok: true, deletedRuntimeId: session?.id ?? null });
+  });
+
+  // Clear finished run history
+  app.delete('/api/colab/runs', (_req: Request, res: Response) => {
+    for (let i = runHistory.length - 1; i >= 0; i--) {
+      if (runHistory[i].status !== 'running') {
+        runHistory.splice(i, 1);
+      }
+    }
+    broadcastEvent('runs_cleared', { timestamp: new Date().toISOString() });
     res.json({ ok: true });
   });
 

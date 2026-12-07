@@ -5,11 +5,13 @@ import type {
   LogEntry,
   NavSection,
   NotebookItem,
+  NotebookRunConfig,
   NotebookRunState,
   RuntimeSession,
   TelemetryPoint,
 } from '../types';
 import { formatTimestamp, formatUptime } from '../lib/colabApi';
+import { DEFAULT_NOTEBOOK_CONFIG, resolveEffectiveEnvMap } from '../lib/storage';
 import { TelemetryChart } from '../components/TelemetryChart';
 
 interface DashboardViewProps {
@@ -20,6 +22,8 @@ interface DashboardViewProps {
   telemetryPoints: TelemetryPoint[];
   notebooks: NotebookItem[];
   notebookEnvs: Record<string, EnvVarEntry[]>;
+  globalEnvs: EnvVarEntry[];
+  notebookConfigs: Record<string, NotebookRunConfig>;
   runs: Record<string, NotebookRunState>;
   startingNotebookId: string | null;
   logs: LogEntry[];
@@ -75,6 +79,8 @@ export function DashboardView({
   telemetryPoints,
   notebooks,
   notebookEnvs,
+  globalEnvs,
+  notebookConfigs,
   runs,
   startingNotebookId,
   logs,
@@ -240,7 +246,16 @@ export function DashboardView({
               const run = runs[nb.id];
               const isRunning = run?.status === 'running';
               const isStarting = startingNotebookId === nb.id;
-              const envCount = notebookEnvs[nb.id]?.length ?? 0;
+              const cfg = notebookConfigs[nb.id] ?? DEFAULT_NOTEBOOK_CONFIG;
+              const effectiveEnvCount = Object.keys(
+                resolveEffectiveEnvMap(
+                  notebookEnvs[nb.id] ?? [],
+                  globalEnvs,
+                  cfg.inheritGlobalEnv !== false
+                )
+              ).length;
+              const hasExtras =
+                cfg.mountDrive || cfg.packages.length > 0 || Boolean(cfg.preferredRuntime);
               return (
                 <div
                   key={nb.id}
@@ -278,12 +293,16 @@ export function DashboardView({
                     <button
                       type="button"
                       onClick={() => onOpenNotebookEnv(nb)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B1120] px-2 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-slate-100 whitespace-nowrap"
-                      title="Configure notebook environment variables"
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs whitespace-nowrap transition-colors ${
+                        effectiveEnvCount > 0 || hasExtras
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                          : 'border-slate-800 bg-[#0B1120] text-slate-300 hover:border-slate-700 hover:text-slate-100'
+                      }`}
+                      title="Configure notebook environment variables & run options"
                     >
-                      <KeyRound className="h-3 w-3 text-slate-400" />
+                      <KeyRound className="h-3 w-3" />
                       <span className="font-mono text-[11px] tabular-nums">
-                        {envCount > 0 ? `Env (${envCount})` : 'Env'}
+                        {effectiveEnvCount > 0 ? `Env (${effectiveEnvCount})` : 'Env'}
                       </span>
                     </button>
                     {isRunning ? (

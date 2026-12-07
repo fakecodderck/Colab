@@ -5,6 +5,7 @@ import { formatTimestamp } from '../lib/colabApi';
 
 interface LogsViewProps {
   logs: LogEntry[];
+  initialSourceFilter?: string | null;
   onClearLogs: () => void;
 }
 
@@ -17,12 +18,18 @@ const LEVEL_FILTERS: Array<{ id: 'all' | LogLevel; label: string }> = [
   { id: 'error', label: 'Error' },
 ];
 
-export function LogsView({ logs, onClearLogs }: LogsViewProps) {
+export function LogsView({ logs, initialSourceFilter, onClearLogs }: LogsViewProps) {
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState<'all' | LogLevel>('all');
-  const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<string>(initialSourceFilter || 'all');
   const [autoScroll, setAutoScroll] = useState(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (initialSourceFilter) {
+      setSourceFilter(initialSourceFilter);
+    }
+  }, [initialSourceFilter]);
 
   const sources = useMemo(() => {
     const set = new Set<string>();

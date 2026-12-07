@@ -2,6 +2,7 @@ import {
   Activity,
   BookOpen,
   Cpu,
+  History,
   LogOut,
   Terminal,
   X,
@@ -30,6 +31,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Dashboard', icon: Activity },
   { id: 'notebooks', label: 'Notebooks', icon: BookOpen },
+  { id: 'runs', label: 'Recent Runs', icon: History },
   { id: 'runtimes', label: 'Runtimes', icon: Cpu },
   { id: 'logs', label: 'Logs', icon: Terminal },
 ];

@@ -75,10 +75,32 @@ export function createRuntime(
   });
 }
 
-export function stopRuntime(runtimeId: string): Promise<{ ok: boolean; runtime: RuntimeSession }> {
-  return apiRequest<{ ok: boolean; runtime: RuntimeSession }>(
+export function stopRuntime(runtimeId: string): Promise<{ ok: boolean; deletedId: string }> {
+  return apiRequest<{ ok: boolean; deletedId: string }>(
     `/api/colab/runtimes/${encodeURIComponent(runtimeId)}`,
     { method: 'DELETE' }
+  );
+}
+
+export function fetchColabUsage(): Promise<{ raw: string; fetchedAt: string }> {
+  return apiRequest<{ raw: string; fetchedAt: string }>('/api/colab/usage');
+}
+
+export function restartRuntimeKernel(
+  runtimeId: string
+): Promise<{ ok: boolean; runtime: RuntimeSession }> {
+  return apiRequest<{ ok: boolean; runtime: RuntimeSession }>(
+    `/api/colab/runtimes/${encodeURIComponent(runtimeId)}/restart-kernel`,
+    { method: 'POST' }
+  );
+}
+
+export function fetchRuntimeFiles(
+  runtimeId: string,
+  remotePath = 'content'
+): Promise<{ path: string; entries: string[] }> {
+  return apiRequest<{ path: string; entries: string[] }>(
+    `/api/colab/runtimes/${encodeURIComponent(runtimeId)}/files?path=${encodeURIComponent(remotePath)}`
   );
 }
 
@@ -88,6 +110,8 @@ export function startNotebookExecution(payload: {
   runtimeId: string;
   cells: string[];
   env?: Record<string, string>;
+  mountDrive?: boolean;
+  packages?: string[];
 }): Promise<{ ok: boolean; run: NotebookRunState; runtime: RuntimeSession }> {
   return apiRequest<{ ok: boolean; run: NotebookRunState; runtime: RuntimeSession }>(
     '/api/colab/notebooks/start',
@@ -98,11 +122,17 @@ export function startNotebookExecution(payload: {
   );
 }
 
-export function stopNotebookExecution(notebookId: string): Promise<{ ok: boolean }> {
-  return apiRequest<{ ok: boolean }>('/api/colab/notebooks/stop', {
+export function stopNotebookExecution(
+  notebookId: string
+): Promise<{ ok: boolean; deletedRuntimeId: string | null }> {
+  return apiRequest<{ ok: boolean; deletedRuntimeId: string | null }>('/api/colab/notebooks/stop', {
     method: 'POST',
     body: JSON.stringify({ notebookId }),
   });
+}
+
+export function clearRunHistory(): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>('/api/colab/runs', { method: 'DELETE' });
 }
 
 export function clearServerLogs(): Promise<{ ok: boolean }> {

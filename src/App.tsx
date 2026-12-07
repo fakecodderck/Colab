@@ -4,18 +4,21 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { FolderGit2, Menu, Plus, Terminal, X } from 'lucide-react';
+import { FolderGit2, Globe, Menu, Plus, Terminal, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   AcceleratorType,
   BridgeInfo,
   ColabStatePayload,
+  ColabUsageInfo,
   EnvVarEntry,
   GitHubFetchedNotebook,
   LogEntry,
   NavSection,
   NotebookItem,
+  NotebookRunConfig,
   NotebookRunState,
+  RunHistoryEntry,
   RuntimeSession,
   TelemetryPoint,
 } from './types';
@@ -29,30 +32,53 @@ import {
   saveNotebookToDrive,
 } from './lib/drive';
 import {
+  clearRunHistory,
   clearServerLogs,
   createRuntime,
   disconnectColabCliAuth,
   fetchColabState,
+  fetchColabUsage,
   probeColabBridge,
+  restartRuntimeKernel,
   startNotebookExecution,
   stopNotebookExecution,
   stopRuntime,
   syncColabSessions,
 } from './lib/colabApi';
+import {
+  DEFAULT_NOTEBOOK_CONFIG,
+  loadActiveRuntimeId,
+  loadGithubNotebooks,
+  loadGlobalEnvs,
+  loadNotebookConfigs,
+  loadNotebookEnvs,
+  loadRunHistory,
+  mergeRunHistory,
+  resolveEffectiveEnvMap,
+  saveActiveRuntimeId,
+  saveGithubNotebooks,
+  saveGlobalEnvs,
+  saveNotebookConfigs,
+  saveNotebookEnvs,
+  saveRunHistory,
+} from './lib/storage';
 import { Sidebar } from './components/Sidebar';
 import { GitHubImportModal } from './components/GitHubImportModal';
 import { NewRuntimeModal } from './components/NewRuntimeModal';
 import { NotebookEnvModal } from './components/NotebookEnvModal';
+import { RuntimeFilesModal } from './components/RuntimeFilesModal';
 import { ColabCliAuthModal } from './components/ColabCliAuthModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { DashboardView } from './views/DashboardView';
 import { NotebooksView } from './views/NotebooksView';
+import { RunsView } from './views/RunsView';
 import { RuntimesView } from './views/RuntimesView';
 import { LogsView } from './views/LogsView';
 
 const SECTION_TITLES: Record<NavSection, string> = {
   dashboard: 'Dashboard',
   notebooks: 'Notebooks',
+  runs: 'Recent Runs',
   runtimes: 'Runtimes',
   logs: 'Logs',
 };
@@ -71,6 +97,12 @@ interface ToastMessage {
   kind: 'info' | 'error';
 }
 
+interface EnvModalState {
+  open: boolean;
+  notebook: NotebookItem | null;
+  initialTab: 'notebook' | 'global' | 'options';
+}
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -80,8 +112,16 @@ export default function App() {
   const [driveConnected, setDriveConnected] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [driveNotebooks, setDriveNotebooks] = useState<NotebookItem[]>([]);
-  const [githubNotebooks, setGithubNotebooks] = useState<NotebookItem[]>([]);
-  const [notebookEnvs, setNotebookEnvs] = useState<Record<string, EnvVarEntry[]>>({});
+  const [githubNotebooks, setGithubNotebooks] = useState<NotebookItem[]>(() =>
+    loadGithubNotebooks()
+  );
+  const [notebookEnvs, setNotebookEnvs] = useState<Record<string, EnvVarEntry[]>>(() =>
+    loadNotebookEnvs()
+  );
+  const [globalEnvs, setGlobalEnvs] = useState<EnvVarEntry[]>(() => loadGlobalEnvs());
+  const [notebookConfigs, setNotebookConfigs] = useState<Record<string, NotebookRunConfig>>(() =>
+    loadNotebookConfigs()
+  );
   const [loadingDrive, setLoadingDrive] = useState(false);
   const [driveError, setDriveError] = useState<string | null>(null);
 
@@ -95,20 +135,55 @@ export default function App() {
     checkedAt: new Date().toISOString(),
   });
   const [runtimes, setRuntimes] = useState<RuntimeSession[]>([]);
-  const [activeRuntimeId, setActiveRuntimeId] = useState<string | null>(null);
+  const [activeRuntimeId, setActiveRuntimeId] = useState<string | null>(() =>
+    loadActiveRuntimeId()
+  );
   const [runs, setRuns] = useState<Record<string, NotebookRunState>>({});
+  const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>(() => loadRunHistory());
   const [telemetryHistory, setTelemetryHistory] = useState<Record<string, TelemetryPoint[]>>({});
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logSourceFilter, setLogSourceFilter] = useState<string | null>(null);
+  const [usageInfo, setUsageInfo] = useState<ColabUsageInfo | null>(null);
 
   // Modals & Toasts
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [runtimeModalOpen, setRuntimeModalOpen] = useState(false);
   const [cliAuthModalOpen, setCliAuthModalOpen] = useState(false);
-  const [envModalNotebook, setEnvModalNotebook] = useState<NotebookItem | null>(null);
+  const [envModalState, setEnvModalState] = useState<EnvModalState>({
+    open: false,
+    notebook: null,
+    initialTab: 'notebook',
+  });
+  const [filesModalRuntime, setFilesModalRuntime] = useState<RuntimeSession | null>(null);
   const [startingNotebookId, setStartingNotebookId] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  // Keep persisted browser state synchronized on every change
+  useEffect(() => {
+    saveNotebookEnvs(notebookEnvs);
+  }, [notebookEnvs]);
+
+  useEffect(() => {
+    saveGlobalEnvs(globalEnvs);
+  }, [globalEnvs]);
+
+  useEffect(() => {
+    saveNotebookConfigs(notebookConfigs);
+  }, [notebookConfigs]);
+
+  useEffect(() => {
+    saveGithubNotebooks(githubNotebooks);
+  }, [githubNotebooks]);
+
+  useEffect(() => {
+    saveActiveRuntimeId(activeRuntimeId);
+  }, [activeRuntimeId]);
+
+  useEffect(() => {
+    saveRunHistory(runHistory);
+  }, [runHistory]);
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
     const id = Date.now();
@@ -160,6 +235,7 @@ export default function App() {
     setBridge(state.bridge);
     setRuntimes(state.runtimes);
     setRuns(state.runs);
+    setRunHistory((prev) => mergeRunHistory(prev, state.runHistory ?? []));
     setTelemetryHistory(state.telemetryHistory);
     setLogs(state.logs);
     setActiveRuntimeId((prev) => {
@@ -221,6 +297,28 @@ export default function App() {
       }
     });
 
+    source.addEventListener('runtime_deleted', (ev) => {
+      try {
+        const { id } = JSON.parse((ev as MessageEvent).data) as { id: string };
+        setRuntimes((prev) => {
+          const remaining = prev.filter((r) => r.id !== id);
+          setActiveRuntimeId((cur) => {
+            if (cur && cur !== id) return cur;
+            return remaining.find((r) => r.status !== 'stopped')?.id ?? null;
+          });
+          return remaining;
+        });
+        setTelemetryHistory((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      } catch {
+        // ignore
+      }
+    });
+
     source.addEventListener('telemetry', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as {
@@ -249,6 +347,19 @@ export default function App() {
       } catch {
         // ignore
       }
+    });
+
+    source.addEventListener('run_history', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as RunHistoryEntry;
+        setRunHistory((prev) => mergeRunHistory(prev, [entry]));
+      } catch {
+        // ignore
+      }
+    });
+
+    source.addEventListener('runs_cleared', () => {
+      setRunHistory((prev) => prev.filter((r) => r.status === 'running'));
     });
 
     source.addEventListener('log', (ev) => {
@@ -322,7 +433,23 @@ export default function App() {
     [runs]
   );
 
-  const handleSaveNotebookEnv = (notebookId: string, entries: EnvVarEntry[]) => {
+  const handleOpenNotebookEnv = (
+    nb: NotebookItem,
+    initialTab: 'notebook' | 'global' | 'options' = 'notebook'
+  ) => {
+    setEnvModalState({ open: true, notebook: nb, initialTab });
+  };
+
+  const handleOpenGlobalEnv = () => {
+    setEnvModalState({ open: true, notebook: null, initialTab: 'global' });
+  };
+
+  const handleSaveNotebookEnvAndConfig = (
+    notebookId: string,
+    entries: EnvVarEntry[],
+    config: NotebookRunConfig,
+    nextGlobalEnvs: EnvVarEntry[]
+  ) => {
     setNotebookEnvs((prev) => {
       const next = { ...prev };
       if (entries.length === 0) {
@@ -330,13 +457,52 @@ export default function App() {
       } else {
         next[notebookId] = entries;
       }
+      saveNotebookEnvs(next);
       return next;
     });
+
+    setNotebookConfigs((prev) => {
+      const next = { ...prev, [notebookId]: config };
+      saveNotebookConfigs(next);
+      return next;
+    });
+
+    setGlobalEnvs(nextGlobalEnvs);
+    saveGlobalEnvs(nextGlobalEnvs);
+
+    const effCount = Object.keys(
+      resolveEffectiveEnvMap(entries, nextGlobalEnvs, config.inheritGlobalEnv)
+    ).length;
     showToast(
-      entries.length > 0
-        ? `Saved ${entries.length} environment variable(s)`
-        : 'Cleared notebook environment variables'
+      effCount > 0
+        ? `Saved config & ${effCount} active env var(s) (persisted)`
+        : 'Saved notebook config (persisted)'
     );
+  };
+
+  const handleSaveGlobalOnly = (nextGlobalEnvs: EnvVarEntry[]) => {
+    setGlobalEnvs(nextGlobalEnvs);
+    saveGlobalEnvs(nextGlobalEnvs);
+    showToast(
+      nextGlobalEnvs.length > 0
+        ? `Saved ${nextGlobalEnvs.length} global env var(s) (persisted)`
+        : 'Cleared global environment variables'
+    );
+  };
+
+  const handlePreferredRuntimeChange = (notebookId: string, runtimeChoice: string) => {
+    setNotebookConfigs((prev) => {
+      const current = prev[notebookId] ?? DEFAULT_NOTEBOOK_CONFIG;
+      const next = {
+        ...prev,
+        [notebookId]: {
+          ...current,
+          preferredRuntime: runtimeChoice || undefined,
+        },
+      };
+      saveNotebookConfigs(next);
+      return next;
+    });
   };
 
   const handleCreateRuntime = async (name: string, accelerator: AcceleratorType) => {
@@ -347,17 +513,38 @@ export default function App() {
 
   const handleRequestStopRuntime = (rt: RuntimeSession) => {
     setConfirmState({
-      title: `Stop runtime "${rt.name}"?`,
+      title: `Stop & disconnect runtime "${rt.name}"?`,
       description: rt.activeNotebookName
-        ? `This terminates "${rt.name}" (${rt.specs.label}) and stops running "${rt.activeNotebookName}".`
-        : `This terminates "${rt.name}" (${rt.specs.label}) and releases its compute resources.`,
-      confirmLabel: 'Stop Runtime',
+        ? `This stops "${rt.activeNotebookName}", disconnects "${rt.name}" (${rt.specs.label}) on Google Colab, and deletes the runtime.`
+        : `This disconnects "${rt.name}" (${rt.specs.label}) on Google Colab and deletes the runtime.`,
+      confirmLabel: 'Stop & Disconnect',
       variant: 'danger',
       action: async () => {
         await stopRuntime(rt.id);
-        showToast(`Stopped runtime "${rt.name}"`);
+        setRuntimes((prev) => prev.filter((r) => r.id !== rt.id));
+        showToast(`Disconnected and deleted runtime "${rt.name}"`);
       },
     });
+  };
+
+  const handleRestartKernel = async (rt: RuntimeSession) => {
+    try {
+      await restartRuntimeKernel(rt.id);
+      showToast(`Restarted kernel for "${rt.name}"`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to restart kernel.';
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleFetchUsage = async () => {
+    try {
+      const info = await fetchColabUsage();
+      setUsageInfo(info);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch Colab compute usage.';
+      showToast(msg, 'error');
+    }
   };
 
   const handleStartNotebook = async (nb: NotebookItem, explicitRuntimeId?: string) => {
@@ -370,7 +557,19 @@ export default function App() {
       return;
     }
 
-    const targetRuntimeId = explicitRuntimeId ?? activeRuntime?.id ?? 'auto:CPU';
+    const cfg = notebookConfigs[nb.id] ?? DEFAULT_NOTEBOOK_CONFIG;
+    const savedPreferred = cfg.preferredRuntime;
+    const preferredValid =
+      savedPreferred &&
+      (savedPreferred.startsWith('auto:') ||
+        runtimes.some((r) => r.id === savedPreferred && r.status !== 'stopped'));
+
+    const targetRuntimeId =
+      explicitRuntimeId ??
+      (preferredValid ? savedPreferred : undefined) ??
+      activeRuntime?.id ??
+      'auto:CPU';
+
     setStartingNotebookId(nb.id);
 
     try {
@@ -398,13 +597,11 @@ export default function App() {
         return;
       }
 
-      const envEntries = notebookEnvs[nb.id] ?? [];
-      const envMap: Record<string, string> = {};
-      for (const entry of envEntries) {
-        if (entry.key.trim()) {
-          envMap[entry.key.trim()] = entry.value;
-        }
-      }
+      const envMap = resolveEffectiveEnvMap(
+        notebookEnvs[nb.id] ?? [],
+        globalEnvs,
+        cfg.inheritGlobalEnv !== false
+      );
 
       if (targetRuntimeId.startsWith('auto:')) {
         showToast(`Provisioning Colab runtime for ${nb.name}...`);
@@ -416,6 +613,8 @@ export default function App() {
         runtimeId: targetRuntimeId,
         cells,
         env: envMap,
+        mountDrive: cfg.mountDrive,
+        packages: cfg.packages,
       });
       if (result.runtime?.id) {
         setActiveRuntimeId(result.runtime.id);
@@ -431,8 +630,15 @@ export default function App() {
 
   const handleStopNotebook = async (notebookId: string) => {
     try {
-      await stopNotebookExecution(notebookId);
-      showToast('Notebook execution stopped');
+      const res = await stopNotebookExecution(notebookId);
+      if (res.deletedRuntimeId) {
+        setRuntimes((prev) => prev.filter((r) => r.id !== res.deletedRuntimeId));
+      }
+      showToast(
+        res.deletedRuntimeId
+          ? 'Stopped notebook and disconnected runtime'
+          : 'Notebook execution stopped'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to stop notebook.';
       showToast(msg, 'error');
@@ -480,8 +686,9 @@ export default function App() {
       }
     }
 
+    const stableId = `gh:${fetched.blobUrl}`;
     const importedNb: NotebookItem = {
-      id: `gh-${Date.now()}`,
+      id: stableId,
       name: fetched.fileName,
       source: 'github',
       modifiedTime: new Date().toISOString(),
@@ -491,7 +698,11 @@ export default function App() {
       githubUrl: fetched.blobUrl,
       codeCells: fetched.codeCells,
     };
-    setGithubNotebooks((prev) => [importedNb, ...prev]);
+    setGithubNotebooks((prev) => {
+      const next = [importedNb, ...prev.filter((item) => item.id !== stableId)];
+      saveGithubNotebooks(next);
+      return next;
+    });
     showToast(`Imported "${importedNb.name}" (${fetched.cellCount} cells)`);
   };
 
@@ -520,7 +731,11 @@ export default function App() {
           setDriveNotebooks((prev) => prev.filter((item) => item.id !== nb.id));
           showToast(`Deleted "${nb.name}" from Google Drive`);
         } else {
-          setGithubNotebooks((prev) => prev.filter((item) => item.id !== nb.id));
+          setGithubNotebooks((prev) => {
+            const next = prev.filter((item) => item.id !== nb.id);
+            saveGithubNotebooks(next);
+            return next;
+          });
           showToast(`Removed "${nb.name}"`);
         }
       },
@@ -548,6 +763,25 @@ export default function App() {
     } catch {
       showToast('Failed to clear logs', 'error');
     }
+  };
+
+  const handleClearRunHistory = async () => {
+    try {
+      await clearRunHistory();
+      setRunHistory((prev) => {
+        const next = prev.filter((r) => r.status === 'running');
+        saveRunHistory(next);
+        return next;
+      });
+      showToast('Cleared finished run history');
+    } catch {
+      showToast('Failed to clear run history', 'error');
+    }
+  };
+
+  const handleViewRunLogs = (sourceName: string) => {
+    setLogSourceFilter(sourceName);
+    setActiveSection('logs');
   };
 
   const handleProbeBridge = async () => {
@@ -583,6 +817,7 @@ export default function App() {
     try {
       const res = await disconnectColabCliAuth();
       setBridge(res.bridge);
+      setUsageInfo(null);
       showToast('Disconnected Colab CLI');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to disconnect Colab CLI.';
@@ -636,14 +871,30 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             {(activeSection === 'dashboard' || activeSection === 'notebooks') && (
-              <button
-                type="button"
-                onClick={() => setGithubModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 hover:text-white whitespace-nowrap shrink-0"
-              >
-                <FolderGit2 className="h-3.5 w-3.5" />
-                <span>Import GitHub</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleOpenGlobalEnv}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    globalEnvs.length > 0
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                      : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span className="font-mono">
+                    {globalEnvs.length > 0 ? `Global Env (${globalEnvs.length})` : 'Global Env'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGithubModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <FolderGit2 className="h-3.5 w-3.5" />
+                  <span>Import GitHub</span>
+                </button>
+              </>
             )}
             {(activeSection === 'dashboard' || activeSection === 'runtimes') &&
               (bridge.mode === 'cli_unauthenticated' ? (
@@ -680,12 +931,14 @@ export default function App() {
               telemetryPoints={activeRuntime ? telemetryHistory[activeRuntime.id] ?? [] : []}
               notebooks={notebooks}
               notebookEnvs={notebookEnvs}
+              globalEnvs={globalEnvs}
+              notebookConfigs={notebookConfigs}
               runs={runs}
               startingNotebookId={startingNotebookId}
               logs={logs}
               onStartNotebook={(nb) => handleStartNotebook(nb)}
               onStopNotebook={handleStopNotebook}
-              onOpenNotebookEnv={setEnvModalNotebook}
+              onOpenNotebookEnv={(nb) => handleOpenNotebookEnv(nb)}
               onNavigate={setActiveSection}
               onOpenNewRuntime={() => setRuntimeModalOpen(true)}
               onOpenCliAuth={() => setCliAuthModalOpen(true)}
@@ -697,6 +950,8 @@ export default function App() {
               bridgeMode={bridge.mode}
               notebooks={notebooks}
               notebookEnvs={notebookEnvs}
+              globalEnvs={globalEnvs}
+              notebookConfigs={notebookConfigs}
               loading={loadingDrive}
               startingNotebookId={startingNotebookId}
               driveError={driveError}
@@ -710,10 +965,22 @@ export default function App() {
               onRefreshDrive={() => loadDriveFiles()}
               onOpenGitHubImport={() => setGithubModalOpen(true)}
               onOpenCliAuth={() => setCliAuthModalOpen(true)}
-              onOpenNotebookEnv={setEnvModalNotebook}
+              onOpenNotebookEnv={(nb) => handleOpenNotebookEnv(nb)}
+              onPreferredRuntimeChange={handlePreferredRuntimeChange}
               onStartNotebook={(nb, rtId) => handleStartNotebook(nb, rtId)}
               onStopNotebook={handleStopNotebook}
               onRequestDeleteNotebook={handleRequestDeleteNotebook}
+            />
+          )}
+
+          {activeSection === 'runs' && (
+            <RunsView
+              runHistory={runHistory}
+              notebooks={notebooks}
+              onReRunNotebook={(nb) => handleStartNotebook(nb)}
+              onStopNotebook={handleStopNotebook}
+              onViewLogs={handleViewRunLogs}
+              onClearHistory={handleClearRunHistory}
             />
           )}
 
@@ -722,18 +989,26 @@ export default function App() {
               bridge={bridge}
               runtimes={runtimes}
               activeRuntimeId={activeRuntime?.id ?? null}
+              usageInfo={usageInfo}
               onSelectRuntime={setActiveRuntimeId}
               onOpenNewRuntime={() => setRuntimeModalOpen(true)}
               onOpenCliAuth={() => setCliAuthModalOpen(true)}
               onDisconnectCli={handleDisconnectCli}
               onRequestStopRuntime={handleRequestStopRuntime}
+              onRestartKernel={handleRestartKernel}
+              onOpenRuntimeFiles={setFilesModalRuntime}
+              onFetchUsage={handleFetchUsage}
               onProbeBridge={handleProbeBridge}
               onSyncSessions={handleSyncSessions}
             />
           )}
 
           {activeSection === 'logs' && (
-            <LogsView logs={logs} onClearLogs={handleClearLogs} />
+            <LogsView
+              logs={logs}
+              initialSourceFilter={logSourceFilter}
+              onClearLogs={handleClearLogs}
+            />
           )}
         </main>
       </div>
@@ -759,10 +1034,25 @@ export default function App() {
       />
 
       <NotebookEnvModal
-        notebook={envModalNotebook}
-        initialEntries={envModalNotebook ? notebookEnvs[envModalNotebook.id] ?? [] : []}
-        onClose={() => setEnvModalNotebook(null)}
-        onSave={handleSaveNotebookEnv}
+        open={envModalState.open}
+        initialTab={envModalState.initialTab}
+        notebook={envModalState.notebook}
+        allNotebooks={notebooks}
+        notebookEnvs={notebookEnvs}
+        globalEnvs={globalEnvs}
+        notebookConfig={
+          envModalState.notebook
+            ? notebookConfigs[envModalState.notebook.id] ?? DEFAULT_NOTEBOOK_CONFIG
+            : DEFAULT_NOTEBOOK_CONFIG
+        }
+        onClose={() => setEnvModalState((prev) => ({ ...prev, open: false }))}
+        onSaveNotebook={handleSaveNotebookEnvAndConfig}
+        onSaveGlobalOnly={handleSaveGlobalOnly}
+      />
+
+      <RuntimeFilesModal
+        runtime={filesModalRuntime}
+        onClose={() => setFilesModalRuntime(null)}
       />
 
       <ConfirmDialog

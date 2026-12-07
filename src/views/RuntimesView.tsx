@@ -1,17 +1,32 @@
 import { useState } from 'react';
-import { Check, Copy, LogOut, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
-import type { BridgeInfo, RuntimeSession } from '../types';
+import {
+  Check,
+  Copy,
+  FolderOpen,
+  Gauge,
+  LogOut,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import type { BridgeInfo, ColabUsageInfo, RuntimeSession } from '../types';
 import { formatUptime } from '../lib/colabApi';
 
 interface RuntimesViewProps {
   bridge: BridgeInfo;
   runtimes: RuntimeSession[];
   activeRuntimeId: string | null;
+  usageInfo: ColabUsageInfo | null;
   onSelectRuntime: (id: string) => void;
   onOpenNewRuntime: () => void;
   onOpenCliAuth: () => void;
   onDisconnectCli: () => Promise<void>;
   onRequestStopRuntime: (rt: RuntimeSession) => void;
+  onRestartKernel: (rt: RuntimeSession) => Promise<void>;
+  onOpenRuntimeFiles: (rt: RuntimeSession) => void;
+  onFetchUsage: () => Promise<void>;
   onProbeBridge: () => Promise<void>;
   onSyncSessions: () => Promise<void>;
 }
@@ -20,17 +35,23 @@ export function RuntimesView({
   bridge,
   runtimes,
   activeRuntimeId,
+  usageInfo,
   onSelectRuntime,
   onOpenNewRuntime,
   onOpenCliAuth,
   onDisconnectCli,
   onRequestStopRuntime,
+  onRestartKernel,
+  onOpenRuntimeFiles,
+  onFetchUsage,
   onProbeBridge,
   onSyncSessions,
 }: RuntimesViewProps) {
   const [probing, setProbing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [loadingUsage, setLoadingUsage] = useState(false);
+  const [restartingId, setRestartingId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const handleProbe = async () => {
@@ -57,6 +78,24 @@ export function RuntimesView({
       await onDisconnectCli();
     } finally {
       setDisconnecting(false);
+    }
+  };
+
+  const handleUsage = async () => {
+    setLoadingUsage(true);
+    try {
+      await onFetchUsage();
+    } finally {
+      setLoadingUsage(false);
+    }
+  };
+
+  const handleRestart = async (rt: RuntimeSession) => {
+    setRestartingId(rt.id);
+    try {
+      await onRestartKernel(rt);
+    } finally {
+      setRestartingId((cur) => (cur === rt.id ? null : cur));
     }
   };
 
@@ -128,6 +167,15 @@ export function RuntimesView({
             <>
               <button
                 type="button"
+                onClick={handleUsage}
+                disabled={loadingUsage}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Gauge className={`h-3.5 w-3.5 ${loadingUsage ? 'animate-pulse text-amber-400' : ''}`} />
+                <span>Compute Usage</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleSync}
                 disabled={syncing}
                 className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
@@ -179,6 +227,12 @@ export function RuntimesView({
           )}
         </div>
       </div>
+
+      {usageInfo && (
+        <div className="rounded-lg border border-slate-800 bg-[#111827] px-4 py-2.5 font-mono text-xs text-slate-300 whitespace-pre-wrap">
+          {usageInfo.raw}
+        </div>
+      )}
 
       {/* Runtimes Table */}
       <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#111827]">
@@ -253,7 +307,7 @@ export function RuntimesView({
                       </span>
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center justify-end gap-2">
+                      <div className="inline-flex items-center justify-end gap-1.5">
                         {!isStopped && !isSelected && (
                           <button
                             type="button"
@@ -264,14 +318,37 @@ export function RuntimesView({
                           </button>
                         )}
                         {!isStopped && (
-                          <button
-                            type="button"
-                            onClick={() => onRequestStopRuntime(rt)}
-                            className="inline-flex items-center gap-1 rounded border border-red-900/70 bg-red-950/50 px-2.5 py-1 text-xs font-medium text-red-300 hover:bg-red-900/60"
-                          >
-                            <Square className="h-3 w-3 fill-current" />
-                            <span>Stop</span>
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onOpenRuntimeFiles(rt)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                              title="Browse remote files (/content)"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              <span>Files</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRestart(rt)}
+                              disabled={restartingId === rt.id}
+                              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                              title="Restart Python kernel"
+                            >
+                              <RotateCcw
+                                className={`h-3 w-3 ${restartingId === rt.id ? 'animate-spin' : ''}`}
+                              />
+                              <span>Restart</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRequestStopRuntime(rt)}
+                              className="inline-flex items-center gap-1 rounded border border-red-900/70 bg-red-950/50 px-2.5 py-1 text-xs font-medium text-red-300 hover:bg-red-900/60"
+                            >
+                              <Square className="h-3 w-3 fill-current" />
+                              <span>Stop</span>
+                            </button>
+                          </>
                         )}
                         {isStopped && <span className="text-slate-600">Terminated</span>}
                       </div>

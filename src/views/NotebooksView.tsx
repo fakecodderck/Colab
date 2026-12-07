@@ -14,16 +14,20 @@ import type {
   BridgeInfo,
   EnvVarEntry,
   NotebookItem,
+  NotebookRunConfig,
   NotebookRunState,
   RuntimeSession,
 } from '../types';
 import { formatBytes, formatRelativeTime } from '../lib/colabApi';
+import { DEFAULT_NOTEBOOK_CONFIG, resolveEffectiveEnvMap } from '../lib/storage';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 
 interface NotebooksViewProps {
   bridgeMode: BridgeInfo['mode'];
   notebooks: NotebookItem[];
   notebookEnvs: Record<string, EnvVarEntry[]>;
+  globalEnvs: EnvVarEntry[];
+  notebookConfigs: Record<string, NotebookRunConfig>;
   loading: boolean;
   startingNotebookId: string | null;
   driveError: string | null;
@@ -38,6 +42,7 @@ interface NotebooksViewProps {
   onOpenGitHubImport: () => void;
   onOpenCliAuth: () => void;
   onOpenNotebookEnv: (nb: NotebookItem) => void;
+  onPreferredRuntimeChange: (notebookId: string, runtimeId: string) => void;
   onStartNotebook: (nb: NotebookItem, runtimeId: string) => void;
   onStopNotebook: (notebookId: string) => void;
   onRequestDeleteNotebook: (nb: NotebookItem) => void;
@@ -50,12 +55,16 @@ const AUTO_RUNTIME_OPTIONS = [
   { value: 'auto:T4', label: 'Auto: T4 GPU' },
   { value: 'auto:L4', label: 'Auto: L4 GPU' },
   { value: 'auto:A100', label: 'Auto: A100 GPU' },
+  { value: 'auto:H100', label: 'Auto: H100 GPU' },
+  { value: 'auto:TPU_V5E1', label: 'Auto: TPU v5e-1' },
 ];
 
 export function NotebooksView({
   bridgeMode,
   notebooks,
   notebookEnvs,
+  globalEnvs,
+  notebookConfigs,
   loading,
   startingNotebookId,
   driveError,
@@ -70,13 +79,13 @@ export function NotebooksView({
   onOpenGitHubImport,
   onOpenCliAuth,
   onOpenNotebookEnv,
+  onPreferredRuntimeChange,
   onStartNotebook,
   onStopNotebook,
   onRequestDeleteNotebook,
 }: NotebooksViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [rowRuntimeMap, setRowRuntimeMap] = useState<Record<string, string>>({});
 
   const availableRuntimes = useMemo(
     () => runtimes.filter((r) => r.status !== 'stopped'),
@@ -95,7 +104,7 @@ export function NotebooksView({
   }, [notebooks, search, statusFilter, runs]);
 
   const getRuntimeForRow = (nbId: string): string => {
-    const chosen = rowRuntimeMap[nbId];
+    const chosen = notebookConfigs[nbId]?.preferredRuntime;
     if (chosen && (chosen.startsWith('auto:') || availableRuntimes.some((r) => r.id === chosen))) {
       return chosen;
     }
@@ -237,7 +246,15 @@ export function NotebooksView({
                 const isRunning = run?.status === 'running';
                 const isStarting = startingNotebookId === nb.id;
                 const assignedRt = getRuntimeForRow(nb.id);
-                const envCount = notebookEnvs[nb.id]?.length ?? 0;
+                const cfg = notebookConfigs[nb.id] ?? DEFAULT_NOTEBOOK_CONFIG;
+                const effectiveEnvCount = Object.keys(
+                  resolveEffectiveEnvMap(
+                    notebookEnvs[nb.id] ?? [],
+                    globalEnvs,
+                    cfg.inheritGlobalEnv !== false
+                  )
+                ).length;
+                const hasRunExtras = cfg.mountDrive || cfg.packages.length > 0;
 
                 return (
                   <tr key={nb.id} className="transition-colors hover:bg-slate-800/30">
@@ -257,9 +274,7 @@ export function NotebooksView({
                       <select
                         value={assignedRt}
                         disabled={isRunning || isStarting || bridgeMode !== 'cli'}
-                        onChange={(e) =>
-                          setRowRuntimeMap((prev) => ({ ...prev, [nb.id]: e.target.value }))
-                        }
+                        onChange={(e) => onPreferredRuntimeChange(nb.id, e.target.value)}
                         className="rounded border border-slate-700 bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none disabled:opacity-50"
                       >
                         {bridgeMode === 'cli_installing' ? (
@@ -303,15 +318,15 @@ export function NotebooksView({
                           type="button"
                           onClick={() => onOpenNotebookEnv(nb)}
                           className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
-                            envCount > 0
+                            effectiveEnvCount > 0 || hasRunExtras
                               ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
                               : 'border-slate-700 bg-[#0B1120] text-slate-300 hover:border-slate-600 hover:text-slate-100'
                           }`}
-                          title="Configure environment variables"
+                          title="Configure environment variables & run options"
                         >
                           <KeyRound className="h-3 w-3" />
                           <span className="font-mono text-[11px] tabular-nums">
-                            {envCount > 0 ? `Env (${envCount})` : 'Env'}
+                            {effectiveEnvCount > 0 ? `Env (${effectiveEnvCount})` : 'Env'}
                           </span>
                         </button>
                         {isRunning ? (

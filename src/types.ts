@@ -1,4 +1,4 @@
-export type NavSection = 'dashboard' | 'notebooks' | 'runtimes' | 'logs';
+export type NavSection = 'dashboard' | 'notebooks' | 'runs' | 'runtimes' | 'logs';
 
 export type AcceleratorType =
   | 'CPU'
@@ -23,6 +23,18 @@ export interface EnvVarEntry {
   id: string;
   key: string;
   value: string;
+}
+
+export interface NotebookRunConfig {
+  inheritGlobalEnv: boolean;
+  mountDrive: boolean;
+  packages: string[];
+  preferredRuntime?: string;
+}
+
+export interface ColabUsageInfo {
+  raw: string;
+  fetchedAt: string;
 }
 
 export interface RuntimeSpecs {
@@ -70,6 +82,25 @@ export interface NotebookRunState {
   totalCells: number;
 }
 
+export interface RunHistoryEntry {
+  runId: string;
+  notebookId: string;
+  notebookName: string;
+  runtimeId: string;
+  runtimeName: string;
+  accelerator: AcceleratorType;
+  status: NotebookRunStatus;
+  startedAt: string;
+  endedAt: string | null;
+  currentCell: number;
+  totalCells: number;
+  envKeys: string[];
+  packages: string[];
+  mountDrive: boolean;
+  exitCode: number | null;
+  errorMessage: string | null;
+}
+
 export interface NotebookItem {
   id: string;
   name: string;
@@ -106,6 +137,7 @@ export interface ColabStatePayload {
   bridge: BridgeInfo;
   runtimes: RuntimeSession[];
   runs: Record<string, NotebookRunState>;
+  runHistory: RunHistoryEntry[];
   telemetryHistory: Record<string, TelemetryPoint[]>;
   logs: LogEntry[];
 }
