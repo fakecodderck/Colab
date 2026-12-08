@@ -9,7 +9,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import type {
   AcceleratorType,
   BridgeInfo,
@@ -1020,38 +1019,47 @@ async function fetchValidatedNotebookFromRawUrl(rawUrl: string): Promise<{
 }
 
 async function startServer(): Promise<void> {
-  await probeColabCli(false);
-
-  if (bridgeInfo.mode === 'cli') {
-    appendLog('info', `Connected to google-colab-cli (${bridgeInfo.cliVersion}).`);
-  } else if (bridgeInfo.mode === 'cli_unauthenticated') {
-    appendLog(
-      'info',
-      `google-colab-cli v${bridgeInfo.cliVersion ?? ''} detected. Click Connect Colab CLI on Runtimes to sign in.`
-    );
-  } else {
-    bridgeInfo.mode = 'cli_installing';
-    // Non-blocking background install so Express binds port 3000 immediately
-    probeColabCli(true)
-      .then((info) => {
-        broadcastEvent('bridge', info);
-        if (info.mode === 'cli') {
-          appendLog('info', `Connected to google-colab-cli (${info.cliVersion}).`);
-        } else if (info.mode === 'cli_unauthenticated') {
+  const initColabCliBridge = () => {
+    probeColabCli(false)
+      .then((initialInfo) => {
+        broadcastEvent('bridge', initialInfo);
+        if (initialInfo.mode === 'cli') {
+          appendLog('info', `Connected to google-colab-cli (${initialInfo.cliVersion}).`);
+          return;
+        }
+        if (initialInfo.mode === 'cli_unauthenticated') {
           appendLog(
             'info',
-            `google-colab-cli v${info.cliVersion ?? ''} installed. Click Connect Colab CLI on Runtimes to sign in.`
+            `google-colab-cli v${initialInfo.cliVersion ?? ''} detected. Click Connect Colab CLI on Runtimes to sign in.`
           );
+          return;
         }
+        bridgeInfo.mode = 'cli_installing';
+        broadcastEvent('bridge', { ...bridgeInfo });
+        return probeColabCli(true).then((info) => {
+          broadcastEvent('bridge', info);
+          if (info.mode === 'cli') {
+            appendLog('info', `Connected to google-colab-cli (${info.cliVersion}).`);
+          } else if (info.mode === 'cli_unauthenticated') {
+            appendLog(
+              'info',
+              `google-colab-cli v${info.cliVersion ?? ''} installed. Click Connect Colab CLI on Runtimes to sign in.`
+            );
+          }
+        });
       })
       .catch(() => {
-        // errors already logged inside installOrRepairColabCli
+        // errors already logged inside probeColabCli / installOrRepairColabCli
       });
-  }
+  };
 
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   // In-memory Drive session store backed by HttpOnly; Secure; SameSite=None; Partitioned cookie
   interface DriveSessionRecord {
@@ -2543,28 +2551,47 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
   });
 
-  // Serve built production bundle when NODE_ENV=production or started via `npm start`
+  // Return JSON 404 for unknown API routes before SPA fallback
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Serve built production bundle when NODE_ENV=production or whenever dist/index.html exists outside `npm run dev`
   const distPath = path.resolve(__dirname, 'dist');
+  const indexHtmlPath = path.join(distPath, 'index.html');
+  const hasDistBuild = fs.existsSync(indexHtmlPath);
+  const isDevLifecycle = process.env.npm_lifecycle_event === 'dev';
   const isProdMode =
-    process.env.NODE_ENV === 'production' ||
-    (process.env.npm_lifecycle_event === 'start' && fs.existsSync(path.join(distPath, 'index.html')));
+    process.env.NODE_ENV === 'production' || (!isDevLifecycle && hasDistBuild);
 
   if (!isProdMode) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { index: 'index.html' }));
+    app.get('/assets/*', (_req: Request, res: Response) => {
+      res.status(404).type('text/plain').send('Asset not found');
+    });
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res
+          .status(503)
+          .type('text/plain')
+          .send('Production build missing (dist/index.html). Run "npm run build" first.');
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     console.log(`ColabControl server listening on http://0.0.0.0:${port}`);
+    initColabCliBridge();
   });
 }
 
