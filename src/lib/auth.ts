@@ -76,14 +76,37 @@ export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (!credential?.accessToken) {
-    throw new Error('Failed to retrieve Google access token.');
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Failed to retrieve Google access token.');
+    }
+    cachedAccessToken = credential.accessToken;
+    await establishServerSession(cachedAccessToken);
+    return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      throw new Error(
+        `Domain "${host}" is not authorized in Firebase Auth. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Sign-in popup was blocked by your browser. Allow popups for this site and try again.');
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Google Sign-In popup was closed before completing.');
+    }
+    if (code === 'auth/api-key-not-valid.-please-pass-a-valid-api-key.' || code === 'auth/invalid-api-key') {
+      throw new Error('Invalid Firebase API key in firebase-applet-config.json.');
+    }
+    throw err;
   }
-  cachedAccessToken = credential.accessToken;
-  await establishServerSession(cachedAccessToken);
-  return { user: result.user, accessToken: cachedAccessToken };
 };
 
 export const getAccessToken = (): string | null => cachedAccessToken;

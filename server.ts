@@ -28,6 +28,10 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '');
+}
+
 let cachedColabRoot: string | null = null;
 
 function getColabPaths() {
@@ -2064,6 +2068,27 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       });
     }
 
+    // Bridge google.colab.userdata.get() to os.environ populated by `colab exec --env`
+    const hasUserdataShimCell = envKeys.length > 0;
+    const userdataShimCode = [
+      'import os as _cc_os',
+      'try:',
+      '    import google.colab.userdata as _cc_ud',
+      "    _cc_orig_get = getattr(_cc_ud, '_cc_orig_get', _cc_ud.get)",
+      '    _cc_ud._cc_orig_get = _cc_orig_get',
+      '    def _cc_userdata_get(key):',
+      '        if key in _cc_os.environ:',
+      '            return _cc_os.environ[key]',
+      "        if hasattr(_cc_ud, 'SecretNotFoundError'):",
+      '            raise _cc_ud.SecretNotFoundError(key)',
+      '        return _cc_orig_get(key)',
+      '    _cc_ud.get = _cc_userdata_get',
+      'except Exception:',
+      '    pass',
+    ].join('\n');
+
+    const nbCellsToRun = hasUserdataShimCell ? [userdataShimCode, ...cells] : cells;
+
     // Write temporary .ipynb so colab exec runs each cell individually on the remote Jupyter kernel
     const tmpNbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colabcontrol-nb-'));
     fs.chmodSync(tmpNbDir, 0o700);
@@ -2081,7 +2106,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
           name: 'python',
         },
       },
-      cells: cells.map((source, idx) => ({
+      cells: nbCellsToRun.map((source, idx) => ({
         cell_type: 'code',
         id: `cell-${idx + 1}`,
         execution_count: null,
@@ -2122,8 +2147,12 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         activeChild = child;
 
         child.stdout.on('data', (chunk: Buffer) => {
-          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
-          for (const line of lines) {
+          const lines = stripAnsi(chunk.toString('utf8'))
+            .split(/\n/)
+            .map((l) => l.trimEnd())
+            .filter((l) => l.trim().length > 0);
+          for (const rawLine of lines) {
+            let line = rawLine;
             if (line.includes('Saving notebook with outputs to') || line.includes("Parsing notebook '")) {
               continue;
             }
@@ -2133,12 +2162,25 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             ) {
               stepLost = true;
             }
-            const cellMatch = line.match(/\[colab\] Executing cell (\d+)\/(\d+)/);
+            const cellMatch = line.match(/\[colab\] Executing cell (\d+)\/(\d+)(.*)/);
             if (cellMatch) {
-              runState.currentCell = Number(cellMatch[1]);
-              historyEntry.currentCell = runState.currentCell;
-              broadcastEvent('run', runState);
-              recordRunHistory(historyEntry);
+              const execIdx = Number(cellMatch[1]);
+              if (hasUserdataShimCell && label === 'colab exec') {
+                if (execIdx === 1) {
+                  continue;
+                }
+                const userIdx = Math.max(1, execIdx - 1);
+                runState.currentCell = userIdx;
+                historyEntry.currentCell = userIdx;
+                broadcastEvent('run', runState);
+                recordRunHistory(historyEntry);
+                line = `[colab] Executing cell ${userIdx}/${cells.length}${cellMatch[3] ?? ''}`;
+              } else {
+                runState.currentCell = execIdx;
+                historyEntry.currentCell = execIdx;
+                broadcastEvent('run', runState);
+                recordRunHistory(historyEntry);
+              }
             }
             appendLog('stdout', line, {
               runtimeId: activeSession.id,
@@ -2150,7 +2192,10 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         });
 
         child.stderr.on('data', (chunk: Buffer) => {
-          const lines = chunk.toString('utf8').split(/\r?\n/).filter(Boolean);
+          const lines = stripAnsi(chunk.toString('utf8'))
+            .split(/\n/)
+            .map((l) => l.trimEnd())
+            .filter((l) => l.trim().length > 0);
           for (const line of lines) {
             appendLog('error', line, {
               runtimeId: activeSession.id,

@@ -756,7 +756,7 @@ export function NotebookEnvModal({
 
           <div className="flex items-center justify-between gap-2 border-t border-slate-800 pt-4">
             <span className="text-[11px] text-slate-500">
-              Saved locally in browser across refreshes
+              Saved across refreshes · Works with os.environ &amp; userdata.get()
             </span>
             <div className="flex items-center gap-2">
               <button
