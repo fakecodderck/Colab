@@ -131,6 +131,37 @@ export function stopNotebookExecution(
   });
 }
 
+export function runNotebookCell(payload: {
+  notebookId: string;
+  notebookName: string;
+  runtimeId: string;
+  cellIndex: number;
+  totalCells: number;
+  code: string;
+  env?: Record<string, string>;
+}): Promise<{ ok: boolean; run: NotebookRunState; runtime: RuntimeSession }> {
+  return apiRequest<{ ok: boolean; run: NotebookRunState; runtime: RuntimeSession }>(
+    '/api/colab/notebooks/cell/run',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function stopNotebookCell(
+  notebookId: string,
+  cellIndex?: number
+): Promise<{ ok: boolean; stoppedCell: number | null; run: NotebookRunState | null }> {
+  return apiRequest<{ ok: boolean; stoppedCell: number | null; run: NotebookRunState | null }>(
+    '/api/colab/notebooks/cell/stop',
+    {
+      method: 'POST',
+      body: JSON.stringify({ notebookId, cellIndex }),
+    }
+  );
+}
+
 export function clearRunHistory(): Promise<{ ok: boolean }> {
   return apiRequest<{ ok: boolean }>('/api/colab/runs', { method: 'DELETE' });
 }

@@ -1,4 +1,4 @@
-import { ArrowRight, KeyRound, Loader2, Play, Square } from 'lucide-react';
+import { ArrowRight, Code2, KeyRound, Loader2, Play, Square } from 'lucide-react';
 import type {
   BridgeInfo,
   EnvVarEntry,
@@ -10,9 +10,10 @@ import type {
   RuntimeSession,
   TelemetryPoint,
 } from '../types';
-import { formatTimestamp, formatUptime } from '../lib/colabApi';
+import { formatUptime } from '../lib/colabApi';
 import { DEFAULT_NOTEBOOK_CONFIG, resolveEffectiveEnvMap } from '../lib/storage';
 import { TelemetryChart } from '../components/TelemetryChart';
+import { LogConsoleBox } from '../components/LogConsoleBox';
 
 interface DashboardViewProps {
   bridgeMode: BridgeInfo['mode'];
@@ -30,6 +31,7 @@ interface DashboardViewProps {
   onStartNotebook: (nb: NotebookItem) => void;
   onStopNotebook: (notebookId: string) => void;
   onOpenNotebookEnv: (nb: NotebookItem) => void;
+  onInspectCells: (nb: NotebookItem) => void;
   onNavigate: (section: NavSection) => void;
   onOpenNewRuntime: () => void;
   onOpenCliAuth: () => void;
@@ -87,6 +89,7 @@ export function DashboardView({
   onStartNotebook,
   onStopNotebook,
   onOpenNotebookEnv,
+  onInspectCells,
   onNavigate,
   onOpenNewRuntime,
   onOpenCliAuth,
@@ -105,8 +108,6 @@ export function DashboardView({
   const cpuPct = latest ? latest.cpuPercent : null;
   const diskPct =
     latest && latest.diskTotalGb > 0 ? (latest.diskUsedGb / latest.diskTotalGb) * 100 : null;
-
-  const recentLogs = logs.slice(-10);
 
   return (
     <div className="space-y-5">
@@ -292,6 +293,17 @@ export function DashboardView({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      onClick={() => onInspectCells(nb)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B1120] px-2 py-1.5 text-xs text-slate-300 transition-colors hover:border-slate-700 hover:text-slate-100 whitespace-nowrap"
+                      title="Inspect cells, run/stop individual cells, and view per-cell logs"
+                    >
+                      <Code2 className="h-3 w-3" />
+                      <span className="font-mono text-[11px] tabular-nums">
+                        {nb.cellCount ? `Cells (${nb.cellCount})` : 'Cells'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onOpenNotebookEnv(nb)}
                       className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs whitespace-nowrap transition-colors ${
                         effectiveEnvCount > 0 || hasExtras
@@ -351,51 +363,16 @@ export function DashboardView({
           </div>
         </div>
 
-        {/* Recent Logs Tail */}
-        <div className="flex flex-col rounded-lg border border-slate-800 bg-[#111827]">
-          <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-            <h2 className="text-sm font-semibold text-slate-100">Recent Logs</h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('logs')}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-slate-100"
-            >
-              <span>Full logs</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-x-auto p-3 font-mono text-[11px] leading-relaxed">
-            {recentLogs.length === 0 ? (
-              <div className="py-8 text-center text-slate-500">No log entries yet.</div>
-            ) : (
-              <div className="space-y-1.5">
-                {recentLogs.map((entry) => (
-                  <div key={entry.id} className="flex items-start gap-2.5">
-                    <span className="shrink-0 text-slate-500 tabular-nums">
-                      {formatTimestamp(entry.timestamp)}
-                    </span>
-                    <span
-                      className={`w-12 shrink-0 uppercase ${
-                        entry.level === 'error'
-                          ? 'text-red-400'
-                          : entry.level === 'warning'
-                            ? 'text-amber-400'
-                            : entry.level === 'cli'
-                              ? 'text-sky-400'
-                              : entry.level === 'stdout'
-                                ? 'text-emerald-400'
-                                : 'text-slate-400'
-                      }`}
-                    >
-                      {entry.level}
-                    </span>
-                    <span className="min-w-0 break-words text-slate-300">{entry.message}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+        {/* Bounded Recent Logs Component Box */}
+        <LogConsoleBox
+          logs={logs}
+          title="Recent Logs"
+          defaultHeight="compact"
+          showSizeToggle={false}
+          showSourceSelect={false}
+          showToolbar={false}
+          onOpenFullView={() => onNavigate('logs')}
+        />
       </div>
     </div>
   );

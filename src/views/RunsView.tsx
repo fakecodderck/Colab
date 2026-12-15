@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Play, Search, Square, Terminal, Trash2 } from 'lucide-react';
-import type { NotebookItem, NotebookRunStatus, RunHistoryEntry } from '../types';
+import type { LogEntry, NotebookItem, NotebookRunStatus, RunHistoryEntry } from '../types';
 import { formatRelativeTime, formatTimestamp } from '../lib/colabApi';
+import { LogConsoleBox } from '../components/LogConsoleBox';
 
 interface RunsViewProps {
   runHistory: RunHistoryEntry[];
   notebooks: NotebookItem[];
+  logs: LogEntry[];
   onReRunNotebook: (nb: NotebookItem) => void;
   onStopNotebook: (notebookId: string) => void;
   onViewLogs: (sourceName: string) => void;
@@ -29,6 +31,7 @@ function formatRunDuration(startedAt: string, endedAt: string | null): string {
 export function RunsView({
   runHistory,
   notebooks,
+  logs,
   onReRunNotebook,
   onStopNotebook,
   onViewLogs,
@@ -36,6 +39,7 @@ export function RunsView({
 }: RunsViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<RunFilter>('all');
+  const [inspectedLogSource, setInspectedLogSource] = useState<string | null>(null);
 
   const notebookById = useMemo(() => {
     const map = new Map<string, NotebookItem>();
@@ -194,8 +198,16 @@ export function RunsView({
                       <div className="inline-flex items-center justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() => onViewLogs(entry.notebookName)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0B1120] px-2 py-1 text-xs font-medium text-slate-300 hover:border-slate-600 hover:text-slate-100"
+                          onClick={() =>
+                            setInspectedLogSource((prev) =>
+                              prev === entry.notebookName ? null : entry.notebookName
+                            )
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                            inspectedLogSource === entry.notebookName
+                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                              : 'border-slate-700 bg-[#0B1120] text-slate-300 hover:border-slate-600 hover:text-slate-100'
+                          }`}
                         >
                           <Terminal className="h-3 w-3" />
                           <span>Logs</span>
@@ -230,6 +242,24 @@ export function RunsView({
           </tbody>
         </table>
       </div>
+
+      {/* Inline Bounded Log Component Box for Selected Run */}
+      {inspectedLogSource && (
+        <LogConsoleBox
+          logs={logs}
+          title={`Run Logs · ${inspectedLogSource}`}
+          sourceFilter={inspectedLogSource}
+          onSourceFilterChange={(next) =>
+            setInspectedLogSource(next === 'all' ? null : next)
+          }
+          defaultHeight="compact"
+          showSizeToggle
+          showSourceSelect={false}
+          showToolbar
+          onOpenFullView={() => onViewLogs(inspectedLogSource)}
+          onClose={() => setInspectedLogSource(null)}
+        />
+      )}
     </div>
   );
 }

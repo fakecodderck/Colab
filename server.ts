@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   AcceleratorType,
   BridgeInfo,
+  CellExecutionState,
   ColabStatePayload,
   GitHubDiscoveredFile,
   LogEntry,
@@ -311,6 +312,7 @@ function appendLog(
     runtimeName?: string | null;
     notebookId?: string | null;
     notebookName?: string | null;
+    cellIndex?: number | null;
   }
 ): LogEntry {
   const entry: LogEntry = {
@@ -321,6 +323,7 @@ function appendLog(
     runtimeName: meta?.runtimeName ?? null,
     notebookId: meta?.notebookId ?? null,
     notebookName: meta?.notebookName ?? null,
+    cellIndex: meta?.cellIndex ?? null,
     message,
   };
   logs.push(entry);
@@ -622,6 +625,8 @@ async function installOrRepairColabCli(): Promise<boolean> {
         ...process.env,
         UV_PYTHON_INSTALL_DIR: pythonInstallDir,
         UV_CACHE_DIR: uvCacheDir,
+        UV_CONCURRENT_DOWNLOADS: '2',
+        UV_CONCURRENT_INSTALLS: '1',
       };
 
       await execFileAsync(uvBin, ['python', 'install', '3.12'], {
@@ -2016,14 +2021,29 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
 
     const cells = rawCells.slice(0, 200);
     const startedAt = new Date().toISOString();
+    const initialCellStates: Record<number, CellExecutionState> = {};
+    for (let i = 1; i <= cells.length; i++) {
+      initialCellStates[i] = {
+        index: i,
+        status: i === 1 ? 'running' : 'queued',
+        startedAt: i === 1 ? startedAt : null,
+        endedAt: null,
+        exitCode: null,
+        errorMessage: null,
+      };
+    }
+
     const runState: NotebookRunState = {
       notebookId,
       notebookName,
       runtimeId: session.id,
       status: 'running',
+      mode: 'all',
       startedAt,
       currentCell: 1,
       totalCells: cells.length,
+      runningCellIndex: 1,
+      cellStates: initialCellStates,
     };
 
     const envKeys = Object.keys(envVars);
@@ -2178,13 +2198,69 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
                   continue;
                 }
                 const userIdx = Math.max(1, execIdx - 1);
+                const nowIso = new Date().toISOString();
+                if (runState.cellStates) {
+                  for (let k = 1; k < userIdx; k++) {
+                    if (runState.cellStates[k]?.status === 'running' || runState.cellStates[k]?.status === 'queued') {
+                      runState.cellStates[k] = {
+                        ...runState.cellStates[k],
+                        status: 'completed',
+                        endedAt: runState.cellStates[k].endedAt ?? nowIso,
+                        exitCode: 0,
+                      };
+                    }
+                  }
+                  runState.cellStates[userIdx] = {
+                    ...(runState.cellStates[userIdx] ?? {
+                      index: userIdx,
+                      endedAt: null,
+                      exitCode: null,
+                      errorMessage: null,
+                    }),
+                    index: userIdx,
+                    status: 'running',
+                    startedAt: nowIso,
+                    endedAt: null,
+                    exitCode: null,
+                    errorMessage: null,
+                  };
+                }
                 runState.currentCell = userIdx;
+                runState.runningCellIndex = userIdx;
                 historyEntry.currentCell = userIdx;
                 broadcastEvent('run', runState);
                 recordRunHistory(historyEntry);
                 line = `[colab] Executing cell ${userIdx}/${cells.length}${cellMatch[3] ?? ''}`;
               } else {
+                const nowIso = new Date().toISOString();
+                if (runState.cellStates) {
+                  for (let k = 1; k < execIdx; k++) {
+                    if (runState.cellStates[k]?.status === 'running' || runState.cellStates[k]?.status === 'queued') {
+                      runState.cellStates[k] = {
+                        ...runState.cellStates[k],
+                        status: 'completed',
+                        endedAt: runState.cellStates[k].endedAt ?? nowIso,
+                        exitCode: 0,
+                      };
+                    }
+                  }
+                  runState.cellStates[execIdx] = {
+                    ...(runState.cellStates[execIdx] ?? {
+                      index: execIdx,
+                      endedAt: null,
+                      exitCode: null,
+                      errorMessage: null,
+                    }),
+                    index: execIdx,
+                    status: 'running',
+                    startedAt: nowIso,
+                    endedAt: null,
+                    exitCode: null,
+                    errorMessage: null,
+                  };
+                }
                 runState.currentCell = execIdx;
+                runState.runningCellIndex = execIdx;
                 historyEntry.currentCell = execIdx;
                 broadcastEvent('run', runState);
                 recordRunHistory(historyEntry);
@@ -2195,6 +2271,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
               runtimeName: activeSession.name,
               notebookId,
               notebookName,
+              cellIndex: label === 'colab exec' ? runState.currentCell : null,
             });
           }
         });
@@ -2210,6 +2287,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
               runtimeName: activeSession.name,
               notebookId,
               notebookName,
+              cellIndex: label === 'colab exec' ? runState.currentCell : null,
             });
           }
         });
@@ -2313,12 +2391,53 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         }
 
         if (aborted) return;
+        const finishedAt = new Date().toISOString();
         runState.status = execRes.code === 0 ? 'completed' : 'error';
-        runState.currentCell = cells.length;
+        runState.runningCellIndex = null;
+        if (runState.cellStates) {
+          if (execRes.code === 0) {
+            for (let k = 1; k <= cells.length; k++) {
+              runState.cellStates[k] = {
+                ...(runState.cellStates[k] ?? { index: k, startedAt: finishedAt, errorMessage: null }),
+                index: k,
+                status: 'completed',
+                endedAt: runState.cellStates[k]?.endedAt ?? finishedAt,
+                exitCode: 0,
+                errorMessage: null,
+              };
+            }
+            runState.currentCell = cells.length;
+          } else {
+            const failedIdx = Math.max(1, Math.min(cells.length, runState.currentCell || 1));
+            for (let k = 1; k < failedIdx; k++) {
+              if (runState.cellStates[k]?.status === 'running' || runState.cellStates[k]?.status === 'queued') {
+                runState.cellStates[k] = {
+                  ...runState.cellStates[k],
+                  status: 'completed',
+                  endedAt: runState.cellStates[k].endedAt ?? finishedAt,
+                  exitCode: 0,
+                };
+              }
+            }
+            runState.cellStates[failedIdx] = {
+              ...(runState.cellStates[failedIdx] ?? { index: failedIdx, startedAt: finishedAt }),
+              index: failedIdx,
+              status: 'error',
+              endedAt: finishedAt,
+              exitCode: execRes.code,
+              errorMessage: `Exited with code ${execRes.code ?? 'unknown'}`,
+            };
+            for (let k = failedIdx + 1; k <= cells.length; k++) {
+              if (runState.cellStates[k]?.status === 'queued') {
+                runState.cellStates[k] = { ...runState.cellStates[k], status: 'idle' };
+              }
+            }
+          }
+        }
         broadcastEvent('run', runState);
         historyEntry.status = runState.status;
-        historyEntry.currentCell = cells.length;
-        historyEntry.endedAt = new Date().toISOString();
+        historyEntry.currentCell = runState.currentCell;
+        historyEntry.endedAt = finishedAt;
         historyEntry.exitCode = execRes.code;
         historyEntry.errorMessage =
           execRes.code === 0 ? null : `Exited with code ${execRes.code ?? 'unknown'}`;
@@ -2333,6 +2452,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             runtimeName: activeSession.name,
             notebookId,
             notebookName,
+            cellIndex: execRes.code === 0 ? null : runState.currentCell,
           }
         );
       } catch (err) {
@@ -2346,10 +2466,23 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         }
         if (!aborted) {
           const msg = err instanceof Error ? err.message : 'Notebook execution failed.';
+          const endedAt = new Date().toISOString();
           runState.status = 'error';
+          runState.runningCellIndex = null;
+          if (runState.cellStates) {
+            const idx = Math.max(1, Math.min(cells.length, runState.currentCell || 1));
+            runState.cellStates[idx] = {
+              ...(runState.cellStates[idx] ?? { index: idx, startedAt: endedAt }),
+              index: idx,
+              status: 'error',
+              endedAt,
+              exitCode: 1,
+              errorMessage: msg,
+            };
+          }
           broadcastEvent('run', runState);
           historyEntry.status = 'error';
-          historyEntry.endedAt = new Date().toISOString();
+          historyEntry.endedAt = endedAt;
           historyEntry.errorMessage = msg;
           recordRunHistory(historyEntry);
           appendLog('error', msg, {
@@ -2357,12 +2490,432 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             runtimeName: activeSession.name,
             notebookId,
             notebookName,
+            cellIndex: runState.currentCell,
           });
         }
       }
     })();
 
     res.json({ ok: true, run: runState, runtime: activeSession });
+  });
+
+  // Run a single particular cell on a live Colab runtime (keeps kernel state across cell runs)
+  app.post('/api/colab/notebooks/cell/run', async (req: Request, res: Response) => {
+    if (bridgeInfo.mode !== 'cli') {
+      res.status(503).json({
+        error:
+          bridgeInfo.mode === 'cli_unauthenticated'
+            ? 'google-colab-cli is not connected. Click Connect Colab CLI to sign in.'
+            : 'google-colab-cli is not installed on this server.',
+      });
+      return;
+    }
+
+    const notebookId = typeof req.body?.notebookId === 'string' ? req.body.notebookId.trim() : '';
+    const notebookName = typeof req.body?.notebookName === 'string' ? req.body.notebookName.trim() : '';
+    const runtimeId = typeof req.body?.runtimeId === 'string' ? req.body.runtimeId.trim() : '';
+    const cellIndex = Number(req.body?.cellIndex);
+    const totalCells = Math.max(1, Math.min(200, Number(req.body?.totalCells) || cellIndex || 1));
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+
+    if (!notebookId || !notebookName) {
+      res.status(400).json({ error: 'notebookId and notebookName are required.' });
+      return;
+    }
+    if (!Number.isInteger(cellIndex) || cellIndex < 1 || cellIndex > 200) {
+      res.status(400).json({ error: 'Valid cellIndex (1–200) is required.' });
+      return;
+    }
+    if (!code.trim()) {
+      res.status(400).json({ error: `Cell ${cellIndex} is empty.` });
+      return;
+    }
+
+    let envVars: Record<string, string>;
+    try {
+      envVars = validateEnvMap(req.body?.env);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid environment variables.' });
+      return;
+    }
+
+    if (activeExecutions.has(notebookId)) {
+      res.status(409).json({
+        error: `Notebook "${notebookName}" already has a cell running. Stop it first before starting Cell ${cellIndex}.`,
+      });
+      return;
+    }
+
+    let session: RuntimeSession | undefined;
+    if (!runtimeId || runtimeId.startsWith('auto:')) {
+      const requestedAcc = runtimeId.startsWith('auto:') ? runtimeId.slice(5) : 'CPU';
+      const acc: AcceleratorType = VALID_ACCELERATORS.has(requestedAcc)
+        ? (requestedAcc as AcceleratorType)
+        : 'CPU';
+      const autoName = `colab-${acc.toLowerCase().replace(/[^a-z0-9]/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+      try {
+        session = await provisionColabRuntime(autoName, acc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to provision Colab runtime.';
+        res.status(502).json({ error: msg });
+        return;
+      }
+    } else {
+      session = runtimes.get(runtimeId);
+    }
+
+    if (!session || session.status === 'stopped') {
+      res.status(400).json({ error: 'Select an active Colab runtime before running a cell.' });
+      return;
+    }
+    if (session.status === 'provisioning') {
+      res.status(409).json({ error: `Runtime "${session.name}" is still provisioning.` });
+      return;
+    }
+    if (session.status === 'busy' && session.activeNotebookId !== notebookId) {
+      res.status(409).json({
+        error: `Runtime "${session.name}" is currently running "${session.activeNotebookName}".`,
+      });
+      return;
+    }
+
+    const startedAt = new Date().toISOString();
+    const existingRun = runs.get(notebookId);
+    const cellStates: Record<number, CellExecutionState> = {
+      ...(existingRun?.cellStates ?? {}),
+      [cellIndex]: {
+        index: cellIndex,
+        status: 'running',
+        startedAt,
+        endedAt: null,
+        exitCode: null,
+        errorMessage: null,
+      },
+    };
+
+    const runState: NotebookRunState = {
+      notebookId,
+      notebookName,
+      runtimeId: session.id,
+      status: 'running',
+      mode: 'cell',
+      startedAt,
+      currentCell: cellIndex,
+      totalCells: Math.max(totalCells, existingRun?.totalCells ?? 0, cellIndex),
+      runningCellIndex: cellIndex,
+      cellStates,
+    };
+
+    const envKeys = Object.keys(envVars);
+    const historyEntry: RunHistoryEntry = {
+      runId: crypto.randomUUID(),
+      notebookId,
+      notebookName: `${notebookName} (Cell ${cellIndex}/${runState.totalCells})`,
+      runtimeId: session.id,
+      runtimeName: session.name,
+      accelerator: session.accelerator,
+      status: 'running',
+      startedAt,
+      endedAt: null,
+      currentCell: cellIndex,
+      totalCells: runState.totalCells,
+      envKeys,
+      packages: [],
+      mountDrive: false,
+      exitCode: null,
+      errorMessage: null,
+    };
+
+    runs.set(notebookId, runState);
+    session.status = 'busy';
+    session.activeNotebookId = notebookId;
+    session.activeNotebookName = `${notebookName} · Cell ${cellIndex}`;
+
+    const cmdPreview = buildCliCommandPreview('exec', session.name);
+    bridgeInfo.lastCommand = `${cmdPreview} (cell ${cellIndex}/${runState.totalCells})`;
+
+    broadcastEvent('bridge', { ...bridgeInfo });
+    broadcastEvent('runtime', session);
+    broadcastEvent('run', runState);
+    recordRunHistory(historyEntry);
+
+    appendLog('cli', `$ ${cmdPreview} — Cell ${cellIndex}/${runState.totalCells} of "${notebookName}"`, {
+      runtimeId: session.id,
+      runtimeName: session.name,
+      notebookId,
+      notebookName,
+      cellIndex,
+    });
+
+    const hasUserdataShimCell = envKeys.length > 0;
+    const userdataShimCode = [
+      'import os as _cc_os',
+      'try:',
+      '    import google.colab.userdata as _cc_ud',
+      "    _cc_orig_get = getattr(_cc_ud, '_cc_orig_get', _cc_ud.get)",
+      '    _cc_ud._cc_orig_get = _cc_orig_get',
+      '    def _cc_userdata_get(key):',
+      '        if key in _cc_os.environ:',
+      '            return _cc_os.environ[key]',
+      "        if hasattr(_cc_ud, 'SecretNotFoundError'):",
+      '            raise _cc_ud.SecretNotFoundError(key)',
+      '        return _cc_orig_get(key)',
+      '    _cc_ud.get = _cc_userdata_get',
+      'except Exception:',
+      '    pass',
+    ].join('\n');
+
+    const nbCellsToRun = hasUserdataShimCell ? [userdataShimCode, code] : [code];
+    const tmpNbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colabcontrol-cell-'));
+    fs.chmodSync(tmpNbDir, 0o700);
+    const tmpNbPath = path.join(tmpNbDir, 'cell.ipynb');
+    const nbPayload = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {
+        kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' },
+        language_info: { name: 'python' },
+      },
+      cells: nbCellsToRun.map((source, idx) => ({
+        cell_type: 'code',
+        id: `cell-${idx + 1}`,
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source,
+      })),
+    };
+    fs.writeFileSync(tmpNbPath, JSON.stringify(nbPayload), { mode: 0o600 });
+
+    const cleanupTmpNbDir = () => {
+      try {
+        fs.rmSync(tmpNbDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    };
+
+    let aborted = false;
+    const execArgs = ['exec', '-s', session.name, '-f', tmpNbPath, '--timeout', '0'];
+    for (const k of envKeys) {
+      execArgs.push('--env', `${k}=${envVars[k]}`);
+    }
+
+    const activeSession = session;
+    const { child } = spawnColabCli(execArgs);
+
+    activeExecutions.set(notebookId, {
+      abort: () => {
+        aborted = true;
+        child.kill('SIGINT');
+        setTimeout(() => {
+          if (!child.killed) {
+            child.kill('SIGTERM');
+          }
+        }, 600);
+      },
+    });
+
+    let sessionLost = false;
+    child.stdout.on('data', (chunk: Buffer) => {
+      const lines = stripAnsi(chunk.toString('utf8'))
+        .split(/\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0);
+      for (const rawLine of lines) {
+        if (
+          rawLine.includes('Saving notebook with outputs to') ||
+          rawLine.includes("Parsing notebook '") ||
+          /\[colab\] Executing cell \d+\/\d+/.test(rawLine)
+        ) {
+          continue;
+        }
+        if (
+          (rawLine.includes("[colab] Session '") && rawLine.includes('not found.')) ||
+          rawLine.includes('appears to be lost')
+        ) {
+          sessionLost = true;
+        }
+        appendLog('stdout', rawLine, {
+          runtimeId: activeSession.id,
+          runtimeName: activeSession.name,
+          notebookId,
+          notebookName,
+          cellIndex,
+        });
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const lines = stripAnsi(chunk.toString('utf8'))
+        .split(/\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0);
+      for (const line of lines) {
+        appendLog('error', line, {
+          runtimeId: activeSession.id,
+          runtimeName: activeSession.name,
+          notebookId,
+          notebookName,
+          cellIndex,
+        });
+      }
+    });
+
+    child.on('error', (err) => {
+      cleanupTmpNbDir();
+      activeExecutions.delete(notebookId);
+      if (activeSession.activeNotebookId === notebookId && runtimes.has(activeSession.id)) {
+        activeSession.activeNotebookId = null;
+        activeSession.activeNotebookName = null;
+        if (activeSession.status !== 'stopped') activeSession.status = 'ready';
+        broadcastEvent('runtime', activeSession);
+      }
+      if (!aborted) {
+        const endedAt = new Date().toISOString();
+        runState.status = 'error';
+        runState.runningCellIndex = null;
+        if (runState.cellStates) {
+          runState.cellStates[cellIndex] = {
+            index: cellIndex,
+            status: 'error',
+            startedAt,
+            endedAt,
+            exitCode: 1,
+            errorMessage: err.message,
+          };
+        }
+        broadcastEvent('run', runState);
+        historyEntry.status = 'error';
+        historyEntry.endedAt = endedAt;
+        historyEntry.errorMessage = err.message;
+        recordRunHistory(historyEntry);
+        appendLog('error', `Cell ${cellIndex} error: ${err.message}`, {
+          runtimeId: activeSession.id,
+          runtimeName: activeSession.name,
+          notebookId,
+          notebookName,
+          cellIndex,
+        });
+      }
+    });
+
+    child.on('close', (code) => {
+      cleanupTmpNbDir();
+      activeExecutions.delete(notebookId);
+      if (sessionLost) {
+        runtimes.delete(activeSession.id);
+        telemetryHistory.delete(activeSession.id);
+        broadcastEvent('runtime_deleted', { id: activeSession.id });
+      } else if (activeSession.activeNotebookId === notebookId && runtimes.has(activeSession.id)) {
+        activeSession.activeNotebookId = null;
+        activeSession.activeNotebookName = null;
+        if (activeSession.status !== 'stopped') activeSession.status = 'ready';
+        broadcastEvent('runtime', activeSession);
+      }
+      if (aborted) return;
+      const endedAt = new Date().toISOString();
+      const succeeded = code === 0;
+      runState.status = succeeded ? 'completed' : 'error';
+      runState.runningCellIndex = null;
+      if (runState.cellStates) {
+        runState.cellStates[cellIndex] = {
+          index: cellIndex,
+          status: succeeded ? 'completed' : 'error',
+          startedAt,
+          endedAt,
+          exitCode: code,
+          errorMessage: succeeded ? null : `Exited with code ${code ?? 'unknown'}`,
+        };
+      }
+      broadcastEvent('run', runState);
+      historyEntry.status = runState.status;
+      historyEntry.endedAt = endedAt;
+      historyEntry.exitCode = code;
+      historyEntry.errorMessage = succeeded ? null : `Exited with code ${code ?? 'unknown'}`;
+      recordRunHistory(historyEntry);
+      appendLog(
+        succeeded ? 'info' : 'error',
+        succeeded
+          ? `Finished Cell ${cellIndex}/${runState.totalCells} of "${notebookName}" (exit code 0).`
+          : `Cell ${cellIndex}/${runState.totalCells} of "${notebookName}" exited with code ${code ?? 'unknown'}.`,
+        {
+          runtimeId: activeSession.id,
+          runtimeName: activeSession.name,
+          notebookId,
+          notebookName,
+          cellIndex,
+        }
+      );
+    });
+
+    res.json({ ok: true, run: runState, runtime: activeSession });
+  });
+
+  // Stop only the currently running cell/execution while keeping the Colab runtime connected
+  app.post('/api/colab/notebooks/cell/stop', (req: Request, res: Response) => {
+    const notebookId = typeof req.body?.notebookId === 'string' ? req.body.notebookId.trim() : '';
+    const requestedCell = Number(req.body?.cellIndex);
+    if (!notebookId) {
+      res.status(400).json({ error: 'notebookId is required.' });
+      return;
+    }
+
+    const handle = activeExecutions.get(notebookId);
+    handle?.abort();
+    activeExecutions.delete(notebookId);
+
+    const run = runs.get(notebookId);
+    const session = run ? runtimes.get(run.runtimeId) : undefined;
+    const targetCell =
+      Number.isInteger(requestedCell) && requestedCell > 0
+        ? requestedCell
+        : (run?.runningCellIndex ?? run?.currentCell ?? null);
+
+    if (run) {
+      const endedAt = new Date().toISOString();
+      run.status = 'idle';
+      run.runningCellIndex = null;
+      if (run.cellStates) {
+        if (targetCell && run.cellStates[targetCell]) {
+          run.cellStates[targetCell] = {
+            ...run.cellStates[targetCell],
+            status: 'stopped',
+            endedAt,
+          };
+        }
+        for (const key of Object.keys(run.cellStates)) {
+          const idx = Number(key);
+          if (run.cellStates[idx]?.status === 'queued') {
+            run.cellStates[idx] = { ...run.cellStates[idx], status: 'idle' };
+          }
+        }
+      }
+      broadcastEvent('run', run);
+      finalizeRunningHistoryForNotebook(notebookId, 'idle');
+      appendLog(
+        'warning',
+        targetCell
+          ? `Stopped Cell ${targetCell} of "${run.notebookName}" (runtime kept active).`
+          : `Stopped active cell of "${run.notebookName}" (runtime kept active).`,
+        {
+          runtimeId: run.runtimeId,
+          runtimeName: session?.name ?? null,
+          notebookId: run.notebookId,
+          notebookName: run.notebookName,
+          cellIndex: targetCell,
+        }
+      );
+    }
+
+    if (session && session.activeNotebookId === notebookId && session.status !== 'stopped') {
+      session.activeNotebookId = null;
+      session.activeNotebookName = null;
+      session.status = 'ready';
+      broadcastEvent('runtime', session);
+    }
+
+    res.json({ ok: true, stoppedCell: targetCell, run: run ?? null });
   });
 
   // Stop Notebook Execution & Disconnect/Delete its Runtime
@@ -2380,7 +2933,25 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     const run = runs.get(notebookId);
     const session = run ? runtimes.get(run.runtimeId) : undefined;
     if (run) {
+      const endedAt = new Date().toISOString();
+      const activeIdx = run.runningCellIndex ?? run.currentCell ?? null;
       run.status = 'idle';
+      run.runningCellIndex = null;
+      if (run.cellStates) {
+        if (activeIdx && run.cellStates[activeIdx]?.status === 'running') {
+          run.cellStates[activeIdx] = {
+            ...run.cellStates[activeIdx],
+            status: 'stopped',
+            endedAt,
+          };
+        }
+        for (const key of Object.keys(run.cellStates)) {
+          const idx = Number(key);
+          if (run.cellStates[idx]?.status === 'queued') {
+            run.cellStates[idx] = { ...run.cellStates[idx], status: 'idle' };
+          }
+        }
+      }
       broadcastEvent('run', run);
       finalizeRunningHistoryForNotebook(notebookId, 'idle');
       appendLog('warning', `Stopped execution of "${run.notebookName}".`, {
@@ -2388,6 +2959,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         runtimeName: session?.name ?? null,
         notebookId: run.notebookId,
         notebookName: run.notebookName,
+        cellIndex: activeIdx,
       });
     }
 
@@ -2590,10 +3162,20 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
 
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
-    console.log(`ColabControl server listening on http://0.0.0.0:${port}`);
+    console.log(
+      `ColabControl server listening on http://0.0.0.0:${port} (mode=${isProdMode ? 'production' : 'development'}, dist=${hasDistBuild})`
+    );
     initColabCliBridge();
   });
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception in ColabControl server:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection in ColabControl server:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start ColabControl server:', err);

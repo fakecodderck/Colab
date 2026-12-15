@@ -32,11 +32,12 @@ Web dashboard for managing **Google Colab** runtimes and notebooks through the o
      *(If your Koyeb environment picks an older Node.js version below 22.18, set the Run command to `npx tsx server.ts` instead.)*
 4. Under **Environment variables & files**, add:
    - `NODE_ENV` = `production`
-   - `PORT` = `3000`
+   - `PORT` = `3000` *(must match the Exposed port below; if you leave Koyeb's default port `8000`, set `PORT=8000` instead)*
 5. Under **Exposed ports / Health checks**:
    - **Port:** `3000`
    - **Protocol:** `HTTP`
    - **Public path:** `/`
+   - **Health check path:** `/healthz` (or `/`)
 6. Select the **Free** instance type and click **Deploy**.
 
 ### 3. Wait for First-Boot CLI Install

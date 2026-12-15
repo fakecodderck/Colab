@@ -40,7 +40,9 @@ import {
   fetchColabUsage,
   probeColabBridge,
   restartRuntimeKernel,
+  runNotebookCell,
   startNotebookExecution,
+  stopNotebookCell,
   stopNotebookExecution,
   stopRuntime,
   syncColabSessions,
@@ -156,6 +158,11 @@ export default function App() {
   });
   const [filesModalRuntime, setFilesModalRuntime] = useState<RuntimeSession | null>(null);
   const [startingNotebookId, setStartingNotebookId] = useState<string | null>(null);
+  const [startingCellKey, setStartingCellKey] = useState<string | null>(null);
+  const [inspectedNotebookId, setInspectedNotebookId] = useState<string | null>(null);
+  const [notebookCellsMap, setNotebookCellsMap] = useState<Record<string, string[]>>({});
+  const [loadingCellsId, setLoadingCellsId] = useState<string | null>(null);
+  const [cellsErrorMap, setCellsErrorMap] = useState<Record<string, string | null>>({});
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -547,6 +554,70 @@ export default function App() {
     }
   };
 
+  const loadNotebookCells = useCallback(
+    async (nb: NotebookItem, forceReload = false): Promise<string[] | null> => {
+      if (!forceReload) {
+        const cached = notebookCellsMap[nb.id] ?? nb.codeCells;
+        if (cached && cached.length > 0) {
+          if (!notebookCellsMap[nb.id]) {
+            setNotebookCellsMap((prev) => ({ ...prev, [nb.id]: cached }));
+          }
+          return cached;
+        }
+      }
+      if (nb.source === 'github') {
+        const cells = nb.codeCells ?? [];
+        setNotebookCellsMap((prev) => ({ ...prev, [nb.id]: cells }));
+        return cells;
+      }
+      if (!driveConnected) {
+        const msg = 'Reconnect Google Drive to detect notebook cells.';
+        setCellsErrorMap((prev) => ({ ...prev, [nb.id]: msg }));
+        showToast(msg, 'error');
+        return null;
+      }
+      setLoadingCellsId(nb.id);
+      setCellsErrorMap((prev) => ({ ...prev, [nb.id]: null }));
+      try {
+        const downloaded = await downloadDriveNotebookCells(nb.id);
+        setNotebookCellsMap((prev) => ({ ...prev, [nb.id]: downloaded.codeCells }));
+        setDriveNotebooks((prev) =>
+          prev.map((item) =>
+            item.id === nb.id
+              ? { ...item, cellCount: downloaded.codeCells.length, codeCells: downloaded.codeCells }
+              : item
+          )
+        );
+        return downloaded.codeCells;
+      } catch (err) {
+        if (err instanceof DriveSessionExpiredError) {
+          setDriveConnected(false);
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to load notebook cells from Drive.';
+        setCellsErrorMap((prev) => ({ ...prev, [nb.id]: msg }));
+        showToast(msg, 'error');
+        return null;
+      } finally {
+        setLoadingCellsId((prev) => (prev === nb.id ? null : prev));
+      }
+    },
+    [driveConnected, notebookCellsMap, showToast]
+  );
+
+  const handleInspectNotebookCells = useCallback(
+    (nb: NotebookItem, navigateToNotebooks = false) => {
+      setInspectedNotebookId((prev) => {
+        if (!navigateToNotebooks && prev === nb.id) return null;
+        return nb.id;
+      });
+      if (navigateToNotebooks) {
+        setActiveSection('notebooks');
+      }
+      void loadNotebookCells(nb, false);
+    },
+    [loadNotebookCells]
+  );
+
   const handleStartNotebook = async (nb: NotebookItem, explicitRuntimeId?: string) => {
     if (bridge.mode === 'cli_unauthenticated') {
       setCliAuthModalOpen(true);
@@ -573,29 +644,15 @@ export default function App() {
     setStartingNotebookId(nb.id);
 
     try {
-      let cells = nb.codeCells;
-      if (nb.source === 'drive' && !cells) {
-        if (!driveConnected) {
-          showToast('Reconnect Google Drive to read notebook contents.', 'error');
-          return;
-        }
-        try {
-          const downloaded = await downloadDriveNotebookCells(nb.id);
-          cells = downloaded.codeCells;
-        } catch (err) {
-          if (err instanceof DriveSessionExpiredError) {
-            setDriveConnected(false);
-          }
-          const msg = err instanceof Error ? err.message : 'Failed to download notebook from Drive.';
-          showToast(msg, 'error');
-          return;
-        }
-      }
-
+      const cells = await loadNotebookCells(nb, false);
       if (!cells || cells.length === 0) {
-        showToast('Notebook has no executable code cells.', 'error');
+        if (cells !== null) {
+          showToast('Notebook has no executable code cells.', 'error');
+        }
         return;
       }
+
+      setInspectedNotebookId(nb.id);
 
       const envMap = resolveEffectiveEnvMap(
         notebookEnvs[nb.id] ?? [],
@@ -619,12 +676,91 @@ export default function App() {
       if (result.runtime?.id) {
         setActiveRuntimeId(result.runtime.id);
       }
-      showToast(`Started ${nb.name} on ${result.runtime?.name ?? 'Colab'}`);
+      showToast(`Started ${nb.name} (${cells.length} cells) on ${result.runtime?.name ?? 'Colab'}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to start notebook.';
       showToast(msg, 'error');
     } finally {
       setStartingNotebookId((prev) => (prev === nb.id ? null : prev));
+    }
+  };
+
+  const handleRunNotebookCell = async (
+    nb: NotebookItem,
+    cellIndex: number,
+    code: string,
+    explicitRuntimeId?: string
+  ) => {
+    if (bridge.mode === 'cli_unauthenticated') {
+      setCliAuthModalOpen(true);
+      return;
+    }
+    if (bridge.mode !== 'cli') {
+      showToast('google-colab-cli is not installed on this server.', 'error');
+      return;
+    }
+
+    const cfg = notebookConfigs[nb.id] ?? DEFAULT_NOTEBOOK_CONFIG;
+    const savedPreferred = cfg.preferredRuntime;
+    const preferredValid =
+      savedPreferred &&
+      (savedPreferred.startsWith('auto:') ||
+        runtimes.some((r) => r.id === savedPreferred && r.status !== 'stopped'));
+
+    const targetRuntimeId =
+      explicitRuntimeId ??
+      (preferredValid ? savedPreferred : undefined) ??
+      activeRuntime?.id ??
+      'auto:CPU';
+
+    const cellKey = `${nb.id}:${cellIndex}`;
+    setStartingCellKey(cellKey);
+
+    try {
+      const envMap = resolveEffectiveEnvMap(
+        notebookEnvs[nb.id] ?? [],
+        globalEnvs,
+        cfg.inheritGlobalEnv !== false
+      );
+      const totalCells =
+        (notebookCellsMap[nb.id] ?? nb.codeCells)?.length ?? nb.cellCount ?? cellIndex;
+
+      if (targetRuntimeId.startsWith('auto:')) {
+        showToast(`Provisioning Colab runtime for Cell ${cellIndex}...`);
+      }
+
+      const result = await runNotebookCell({
+        notebookId: nb.id,
+        notebookName: nb.name,
+        runtimeId: targetRuntimeId,
+        cellIndex,
+        totalCells,
+        code,
+        env: envMap,
+      });
+      if (result.runtime?.id) {
+        setActiveRuntimeId(result.runtime.id);
+      }
+      showToast(`Running Cell ${cellIndex}/${totalCells} on ${result.runtime?.name ?? 'Colab'}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to run Cell ${cellIndex}.`;
+      showToast(msg, 'error');
+    } finally {
+      setStartingCellKey((prev) => (prev === cellKey ? null : prev));
+    }
+  };
+
+  const handleStopNotebookCell = async (notebookId: string, cellIndex?: number) => {
+    try {
+      const res = await stopNotebookCell(notebookId, cellIndex);
+      showToast(
+        res.stoppedCell
+          ? `Stopped Cell ${res.stoppedCell} (runtime kept active)`
+          : 'Stopped running cell (runtime kept active)'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to stop cell.';
+      showToast(msg, 'error');
     }
   };
 
@@ -854,8 +990,8 @@ export default function App() {
       {/* Main Content Wrapper */}
       <div className="flex min-h-screen flex-col lg:pl-60">
         {/* Minimal Top Header — NO navigation tabs */}
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-800 bg-[#0B1120]/95 px-5 backdrop-blur-sm">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-800/90 bg-[#0B1120]/95 px-5 backdrop-blur-sm lg:px-6">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
@@ -864,9 +1000,15 @@ export default function App() {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <h1 className="text-base font-semibold text-slate-100 whitespace-nowrap">
-              {SECTION_TITLES[activeSection]}
-            </h1>
+            <div className="flex items-center gap-2 min-w-0 text-sm">
+              <span className="hidden text-slate-500 sm:inline">Workspace</span>
+              <span className="hidden text-slate-700 sm:inline" aria-hidden="true">
+                /
+              </span>
+              <h1 className="truncate font-semibold text-slate-100 whitespace-nowrap">
+                {SECTION_TITLES[activeSection]}
+              </h1>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -921,7 +1063,7 @@ export default function App() {
         </header>
 
         {/* Active Section Viewport */}
-        <main className="flex-1 p-5">
+        <main className="mx-auto w-full max-w-[1440px] flex-1 p-5 lg:p-6">
           {activeSection === 'dashboard' && (
             <DashboardView
               bridgeMode={bridge.mode}
@@ -939,6 +1081,7 @@ export default function App() {
               onStartNotebook={(nb) => handleStartNotebook(nb)}
               onStopNotebook={handleStopNotebook}
               onOpenNotebookEnv={(nb) => handleOpenNotebookEnv(nb)}
+              onInspectCells={(nb) => handleInspectNotebookCells(nb, true)}
               onNavigate={setActiveSection}
               onOpenNewRuntime={() => setRuntimeModalOpen(true)}
               onOpenCliAuth={() => setCliAuthModalOpen(true)}
@@ -954,6 +1097,7 @@ export default function App() {
               notebookConfigs={notebookConfigs}
               loading={loadingDrive}
               startingNotebookId={startingNotebookId}
+              startingCellKey={startingCellKey}
               driveError={driveError}
               isSignedIn={Boolean(user)}
               driveConnected={driveConnected}
@@ -961,6 +1105,11 @@ export default function App() {
               runtimes={runtimes}
               activeRuntimeId={activeRuntime?.id ?? null}
               runs={runs}
+              logs={logs}
+              inspectedNotebookId={inspectedNotebookId}
+              notebookCellsMap={notebookCellsMap}
+              loadingCellsId={loadingCellsId}
+              cellsErrorMap={cellsErrorMap}
               onSignIn={handleSignIn}
               onRefreshDrive={() => loadDriveFiles()}
               onOpenGitHubImport={() => setGithubModalOpen(true)}
@@ -969,7 +1118,15 @@ export default function App() {
               onPreferredRuntimeChange={handlePreferredRuntimeChange}
               onStartNotebook={(nb, rtId) => handleStartNotebook(nb, rtId)}
               onStopNotebook={handleStopNotebook}
+              onInspectCells={(nb) => handleInspectNotebookCells(nb, false)}
+              onReloadCells={(nb) => {
+                void loadNotebookCells(nb, true);
+              }}
+              onCloseCellRunner={() => setInspectedNotebookId(null)}
+              onRunCell={handleRunNotebookCell}
+              onStopCell={handleStopNotebookCell}
               onRequestDeleteNotebook={handleRequestDeleteNotebook}
+              onViewLogs={handleViewRunLogs}
             />
           )}
 
@@ -977,6 +1134,7 @@ export default function App() {
             <RunsView
               runHistory={runHistory}
               notebooks={notebooks}
+              logs={logs}
               onReRunNotebook={(nb) => handleStartNotebook(nb)}
               onStopNotebook={handleStopNotebook}
               onViewLogs={handleViewRunLogs}

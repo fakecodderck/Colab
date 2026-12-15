@@ -17,6 +17,8 @@ export type NotebookSource = 'drive' | 'github';
 
 export type NotebookRunStatus = 'idle' | 'running' | 'completed' | 'error';
 
+export type CellRunStatus = 'idle' | 'queued' | 'running' | 'completed' | 'stopped' | 'error';
+
 export type LogLevel = 'info' | 'stdout' | 'warning' | 'error' | 'cli';
 
 export interface EnvVarEntry {
@@ -72,14 +74,26 @@ export interface RuntimeSession {
   latestTelemetry: TelemetryPoint | null;
 }
 
+export interface CellExecutionState {
+  index: number;
+  status: CellRunStatus;
+  startedAt: string | null;
+  endedAt: string | null;
+  exitCode: number | null;
+  errorMessage: string | null;
+}
+
 export interface NotebookRunState {
   notebookId: string;
   notebookName: string;
   runtimeId: string;
   status: NotebookRunStatus;
+  mode?: 'all' | 'cell';
   startedAt: string;
   currentCell: number;
   totalCells: number;
+  runningCellIndex?: number | null;
+  cellStates?: Record<number, CellExecutionState>;
 }
 
 export interface RunHistoryEntry {
@@ -121,6 +135,7 @@ export interface LogEntry {
   runtimeName: string | null;
   notebookId: string | null;
   notebookName: string | null;
+  cellIndex?: number | null;
   message: string;
 }
 

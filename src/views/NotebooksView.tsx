@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Code2,
   ExternalLink,
   FolderGit2,
   KeyRound,
@@ -8,11 +9,13 @@ import {
   RefreshCw,
   Search,
   Square,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type {
   BridgeInfo,
   EnvVarEntry,
+  LogEntry,
   NotebookItem,
   NotebookRunConfig,
   NotebookRunState,
@@ -21,6 +24,8 @@ import type {
 import { formatBytes, formatRelativeTime } from '../lib/colabApi';
 import { DEFAULT_NOTEBOOK_CONFIG, resolveEffectiveEnvMap } from '../lib/storage';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
+import { LogConsoleBox } from '../components/LogConsoleBox';
+import { NotebookCellRunner } from '../components/NotebookCellRunner';
 
 interface NotebooksViewProps {
   bridgeMode: BridgeInfo['mode'];
@@ -30,6 +35,7 @@ interface NotebooksViewProps {
   notebookConfigs: Record<string, NotebookRunConfig>;
   loading: boolean;
   startingNotebookId: string | null;
+  startingCellKey: string | null;
   driveError: string | null;
   isSignedIn: boolean;
   driveConnected: boolean;
@@ -37,6 +43,11 @@ interface NotebooksViewProps {
   runtimes: RuntimeSession[];
   activeRuntimeId: string | null;
   runs: Record<string, NotebookRunState>;
+  logs: LogEntry[];
+  inspectedNotebookId: string | null;
+  notebookCellsMap: Record<string, string[]>;
+  loadingCellsId: string | null;
+  cellsErrorMap: Record<string, string | null>;
   onSignIn: () => void;
   onRefreshDrive: () => void;
   onOpenGitHubImport: () => void;
@@ -45,7 +56,13 @@ interface NotebooksViewProps {
   onPreferredRuntimeChange: (notebookId: string, runtimeId: string) => void;
   onStartNotebook: (nb: NotebookItem, runtimeId: string) => void;
   onStopNotebook: (notebookId: string) => void;
+  onInspectCells: (nb: NotebookItem) => void;
+  onReloadCells: (nb: NotebookItem) => void;
+  onCloseCellRunner: () => void;
+  onRunCell: (nb: NotebookItem, cellIndex: number, code: string, runtimeId?: string) => void;
+  onStopCell: (notebookId: string, cellIndex?: number) => void;
   onRequestDeleteNotebook: (nb: NotebookItem) => void;
+  onViewLogs: (sourceName: string) => void;
 }
 
 type StatusFilter = 'all' | 'running' | 'idle';
@@ -67,6 +84,7 @@ export function NotebooksView({
   notebookConfigs,
   loading,
   startingNotebookId,
+  startingCellKey,
   driveError,
   isSignedIn,
   driveConnected,
@@ -74,6 +92,11 @@ export function NotebooksView({
   runtimes,
   activeRuntimeId,
   runs,
+  logs,
+  inspectedNotebookId,
+  notebookCellsMap,
+  loadingCellsId,
+  cellsErrorMap,
   onSignIn,
   onRefreshDrive,
   onOpenGitHubImport,
@@ -82,10 +105,22 @@ export function NotebooksView({
   onPreferredRuntimeChange,
   onStartNotebook,
   onStopNotebook,
+  onInspectCells,
+  onReloadCells,
+  onCloseCellRunner,
+  onRunCell,
+  onStopCell,
   onRequestDeleteNotebook,
+  onViewLogs,
 }: NotebooksViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [inspectedLogSource, setInspectedLogSource] = useState<string | null>(null);
+
+  const inspectedNotebook = useMemo(
+    () => (inspectedNotebookId ? notebooks.find((n) => n.id === inspectedNotebookId) ?? null : null),
+    [inspectedNotebookId, notebooks]
+  );
 
   const availableRuntimes = useMemo(
     () => runtimes.filter((r) => r.status !== 'stopped'),
@@ -316,6 +351,23 @@ export function NotebooksView({
                       <div className="inline-flex items-center justify-end gap-1.5">
                         <button
                           type="button"
+                          onClick={() => onInspectCells(nb)}
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                            inspectedNotebookId === nb.id
+                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                              : 'border-slate-700 bg-[#0B1120] text-slate-300 hover:border-slate-600 hover:text-slate-100'
+                          }`}
+                          title="Detect cells, run or stop individual cells, and view per-cell logs"
+                        >
+                          <Code2 className="h-3 w-3" />
+                          <span className="font-mono text-[11px] tabular-nums">
+                            {(notebookCellsMap[nb.id]?.length ?? nb.cellCount)
+                              ? `Cells (${notebookCellsMap[nb.id]?.length ?? nb.cellCount})`
+                              : 'Cells'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => onOpenNotebookEnv(nb)}
                           className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors ${
                             effectiveEnvCount > 0 || hasRunExtras
@@ -363,6 +415,21 @@ export function NotebooksView({
                             <span>{isStarting ? 'Starting' : 'Start'}</span>
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInspectedLogSource((prev) => (prev === nb.name ? null : nb.name))
+                          }
+                          title="Toggle live log box for this notebook"
+                          className={`rounded p-1.5 transition-colors ${
+                            inspectedLogSource === nb.name
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+                          }`}
+                          aria-label={`Inspect logs for ${nb.name}`}
+                        >
+                          <Terminal className="h-3.5 w-3.5" />
+                        </button>
                         <a
                           href={nb.webViewLink}
                           target="_blank"
@@ -391,6 +458,58 @@ export function NotebooksView({
           </tbody>
         </table>
       </div>
+
+      {/* Interactive Cell Runner & Per-Cell Log Component Box */}
+      {inspectedNotebook && (
+        <NotebookCellRunner
+          notebook={inspectedNotebook}
+          cells={notebookCellsMap[inspectedNotebook.id] ?? inspectedNotebook.codeCells ?? null}
+          loadingCells={loadingCellsId === inspectedNotebook.id}
+          cellsError={cellsErrorMap[inspectedNotebook.id] ?? null}
+          bridgeMode={bridgeMode}
+          runtimes={runtimes}
+          selectedRuntimeId={getRuntimeForRow(inspectedNotebook.id)}
+          runState={runs[inspectedNotebook.id]}
+          startingCellKey={startingCellKey}
+          logs={logs}
+          onRefreshCells={() => onReloadCells(inspectedNotebook)}
+          onRuntimeChange={(rtId) => onPreferredRuntimeChange(inspectedNotebook.id, rtId)}
+          onRunAll={() =>
+            onStartNotebook(inspectedNotebook, getRuntimeForRow(inspectedNotebook.id) || 'auto:CPU')
+          }
+          onStopAndDisconnect={() => onStopNotebook(inspectedNotebook.id)}
+          onRunCell={(cellIdx, code) =>
+            onRunCell(
+              inspectedNotebook,
+              cellIdx,
+              code,
+              getRuntimeForRow(inspectedNotebook.id) || 'auto:CPU'
+            )
+          }
+          onStopCell={(cellIdx) => onStopCell(inspectedNotebook.id, cellIdx)}
+          onOpenCliAuth={onOpenCliAuth}
+          onOpenFullLogs={onViewLogs}
+          onClose={onCloseCellRunner}
+        />
+      )}
+
+      {/* Inline Bounded Log Component Box */}
+      {inspectedLogSource && (
+        <LogConsoleBox
+          logs={logs}
+          title={`Notebook Logs · ${inspectedLogSource}`}
+          sourceFilter={inspectedLogSource}
+          onSourceFilterChange={(next) =>
+            setInspectedLogSource(next === 'all' ? null : next)
+          }
+          defaultHeight="compact"
+          showSizeToggle
+          showSourceSelect={false}
+          showToolbar
+          onOpenFullView={() => onViewLogs(inspectedLogSource)}
+          onClose={() => setInspectedLogSource(null)}
+        />
+      )}
     </div>
   );
 }

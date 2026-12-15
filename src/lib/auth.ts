@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   getAuth,
@@ -6,23 +6,42 @@ import {
   onAuthStateChanged,
   setPersistence,
   signInWithPopup,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const SCOPES = ['https://www.googleapis.com/auth/drive'];
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+interface AuthContext {
+  app: FirebaseApp;
+  auth: Auth;
+  provider: GoogleAuthProvider;
+}
 
-// Persist Firebase login state across browser reloads
-setPersistence(auth, browserLocalPersistence).catch(() => {
-  // fallback to Firebase default persistence
-});
+let cachedContext: AuthContext | null = null;
+let initError: Error | null = null;
 
-const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
+function getAuthContext(): AuthContext | null {
+  if (cachedContext) return cachedContext;
+  if (initError) return null;
+  try {
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    setPersistence(auth, browserLocalPersistence).catch(() => {
+      // fallback to Firebase default persistence
+    });
+    const provider = new GoogleAuthProvider();
+    for (const scope of SCOPES) {
+      provider.addScope(scope);
+    }
+    cachedContext = { app, auth, provider };
+    return cachedContext;
+  } catch (err) {
+    initError = err instanceof Error ? err : new Error('Failed to initialize Firebase Auth.');
+    console.error('Firebase Auth initialization failed:', initError);
+    return null;
+  }
 }
 
 // Keep OAuth access token strictly in memory (never localStorage/sessionStorage)
@@ -57,7 +76,12 @@ export const initAuth = (
   onUserSignedIn: (user: User, hasDriveSession: boolean) => void,
   onUserSignedOut: () => void
 ) => {
-  return onAuthStateChanged(auth, async (user: User | null) => {
+  const ctx = getAuthContext();
+  if (!ctx) {
+    onUserSignedOut();
+    return () => {};
+  }
+  return onAuthStateChanged(ctx.auth, async (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
         onUserSignedIn(user, true);
@@ -76,8 +100,12 @@ export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
+  const ctx = getAuthContext();
+  if (!ctx) {
+    throw initError ?? new Error('Firebase Auth is not configured.');
+  }
   try {
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(ctx.auth, ctx.provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Failed to retrieve Google access token.');
@@ -118,5 +146,8 @@ export const logout = async (): Promise<void> => {
     credentials: 'include',
     headers: { 'X-Requested-With': 'ColabControl' },
   }).catch(() => {});
-  await auth.signOut();
+  const ctx = getAuthContext();
+  if (ctx) {
+    await ctx.auth.signOut();
+  }
 };
