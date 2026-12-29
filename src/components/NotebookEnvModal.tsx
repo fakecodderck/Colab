@@ -356,7 +356,7 @@ export function NotebookEnvModal({
       aria-modal="true"
       aria-labelledby="notebook-env-title"
     >
-      <div className="w-full max-w-2xl rounded-lg border border-slate-800 bg-[#111827] p-5">
+      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-slate-800 bg-[#111827] p-4 sm:p-5">
         <div className="flex items-center justify-between gap-4">
           <div className="flex min-w-0 items-center gap-2">
             {notebook ? (

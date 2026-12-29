@@ -52,17 +52,17 @@ function MetricCard({
 }) {
   const clamped = percent === null ? 0 : Math.max(0, Math.min(100, percent));
   return (
-    <div className="rounded-lg border border-slate-800 bg-[#111827] p-4">
-      <div className="flex items-center justify-between text-xs text-slate-400">
-        <span>{label}</span>
-        <span className="font-mono tabular-nums text-slate-300">
+    <div className="rounded-lg border border-slate-800 bg-[#111827] p-3.5 sm:p-4">
+      <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+        <span className="truncate">{label}</span>
+        <span className="shrink-0 font-mono tabular-nums text-slate-300">
           {percent === null ? '—' : `${clamped.toFixed(0)}%`}
         </span>
       </div>
-      <div className="mt-2 font-mono text-2xl font-semibold text-slate-100 tabular-nums">
+      <div className="mt-2 font-mono text-xl font-semibold text-slate-100 tabular-nums sm:text-2xl">
         {primary}
       </div>
-      <div className="mt-1 font-mono text-xs text-slate-400 tabular-nums">{secondary}</div>
+      <div className="mt-1 truncate font-mono text-[11px] text-slate-400 tabular-nums sm:text-xs">{secondary}</div>
       <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
         <div
           className="h-full rounded-full transition-all duration-300"
@@ -112,14 +112,14 @@ export function DashboardView({
   return (
     <div className="space-y-5">
       {/* Runtime selector strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#111827] px-4 py-3">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+      <div className="flex flex-col gap-2.5 rounded-lg border border-slate-800 bg-[#111827] px-3.5 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5 text-xs sm:gap-3">
           <span className="text-slate-400">Runtime</span>
           {activeRuntimes.length > 0 ? (
             <select
               value={activeRuntime?.id ?? ''}
               onChange={(e) => onSelectRuntime(e.target.value)}
-              className="rounded-md border border-slate-700 bg-[#0B1120] px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+              className="max-w-full rounded-md border border-slate-700 bg-[#0B1120] px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
             >
               {activeRuntimes.map((rt) => (
                 <option key={rt.id} value={rt.id}>
@@ -148,19 +148,19 @@ export function DashboardView({
             </button>
           )}
           {activeRuntime && (
-            <div className="flex items-center gap-2 font-mono text-slate-400 tabular-nums">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-slate-400 tabular-nums sm:text-xs">
               <span>{activeRuntime.specs.acceleratorName}</span>
               <span aria-hidden="true">·</span>
               <span>Uptime {formatUptime(activeRuntime.startedAt)}</span>
               <span aria-hidden="true">·</span>
               <span
-                className={
+                className={`max-w-[200px] truncate ${
                   activeRuntime.status === 'busy'
                     ? 'text-amber-400'
                     : activeRuntime.status === 'ready'
                       ? 'text-emerald-400'
                       : 'text-slate-400'
-                }
+                }`}
               >
                 {activeRuntime.status === 'busy'
                   ? `Running ${activeRuntime.activeNotebookName}`
@@ -170,7 +170,7 @@ export function DashboardView({
           )}
         </div>
 
-        <span className="font-mono text-xs text-slate-400 tabular-nums">
+        <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums sm:text-xs">
           Disk{' '}
           {latest && diskPct !== null
             ? `${latest.diskUsedGb.toFixed(1)} / ${latest.diskTotalGb.toFixed(1)} GB (${diskPct.toFixed(0)}%)`
@@ -179,7 +179,7 @@ export function DashboardView({
       </div>
 
       {/* 4-column Resource Metric Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         <MetricCard
           label="GPU Compute"
           primary={gpuPct !== null ? `${gpuPct.toFixed(1)}%` : '—'}
@@ -260,13 +260,13 @@ export function DashboardView({
               return (
                 <div
                   key={nb.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm hover:bg-slate-800/30"
+                  className="flex flex-col gap-2.5 px-4 py-3 text-sm hover:bg-slate-800/30 sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:py-2.5"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-mono text-xs font-medium text-slate-200">
                       {nb.name}
                     </div>
-                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
                       <span className="capitalize">{nb.source}</span>
                       <span aria-hidden="true">·</span>
                       <span
@@ -290,7 +290,7 @@ export function DashboardView({
                       </span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => onInspectCells(nb)}

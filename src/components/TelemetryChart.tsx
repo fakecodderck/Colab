@@ -96,7 +96,7 @@ export function TelemetryChart({ points, hasGpu }: TelemetryChartProps) {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {seriesOrder.map((key) => {
             const cfg = SERIES_CONFIG[key];
             const isOn = visible[key];
@@ -127,19 +127,29 @@ export function TelemetryChart({ points, hasGpu }: TelemetryChartProps) {
       </div>
 
       {data.length === 0 ? (
-        <div className="flex h-[220px] items-center justify-center rounded-md border border-dashed border-slate-800 bg-[#0B1120] text-xs text-slate-500">
+        <div className="flex h-[180px] sm:h-[220px] items-center justify-center rounded-md border border-dashed border-slate-800 bg-[#0B1120] px-4 text-center text-xs text-slate-500">
           No live telemetry data. Connect a Colab runtime via google-colab-cli.
         </div>
       ) : (
         <div className="relative w-full overflow-hidden">
           <svg
             viewBox={`0 0 ${width} ${height}`}
-            className="h-[220px] w-full select-none"
+            className="h-[180px] w-full select-none touch-pan-y sm:h-[220px]"
             onMouseLeave={() => setHoverIdx(null)}
             onMouseMove={(e) => {
               if (data.length === 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = ((e.clientX - rect.left) / rect.width) * width;
+              const clamped = Math.max(padLeft, Math.min(padLeft + plotW, relX));
+              const ratio = (clamped - padLeft) / plotW;
+              const idx = Math.round(ratio * (data.length - 1));
+              setHoverIdx(Math.max(0, Math.min(data.length - 1, idx)));
+            }}
+            onTouchEnd={() => setHoverIdx(null)}
+            onTouchMove={(e) => {
+              if (data.length === 0 || e.touches.length === 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = ((e.touches[0].clientX - rect.left) / rect.width) * width;
               const clamped = Math.max(padLeft, Math.min(padLeft + plotW, relX));
               const ratio = (clamped - padLeft) / plotW;
               const idx = Math.round(ratio * (data.length - 1));

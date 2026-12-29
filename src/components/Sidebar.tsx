@@ -4,6 +4,7 @@ import {
   Cpu,
   History,
   LogOut,
+  Plug,
   Terminal,
   X,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ const NAV_ITEMS: Array<{
   { id: 'runs', label: 'Recent Runs', icon: History },
   { id: 'runtimes', label: 'Runtimes', icon: Cpu },
   { id: 'logs', label: 'Logs', icon: Terminal },
+  { id: 'mcp', label: 'MCP Server', icon: Plug },
 ];
 
 export function Sidebar({
@@ -63,7 +65,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onCloseMobile}
-          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:hidden"
+          className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:hidden"
           aria-label="Close sidebar"
         >
           <X className="h-4 w-4" />
@@ -83,7 +85,7 @@ export function Sidebar({
                 onSelectSection(item.id);
                 onCloseMobile();
               }}
-              className={`flex w-full items-center justify-between rounded-md px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`flex w-full items-center justify-between rounded-md px-3 py-2.5 lg:py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                 isActive
                   ? 'bg-slate-800 text-amber-400'
                   : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100'
@@ -203,7 +205,7 @@ export function Sidebar({
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-60 max-w-[80vw]">{sidebarBody}</aside>
+          <aside className="relative z-10 w-64 max-w-[82vw]">{sidebarBody}</aside>
         </div>
       )}
     </>

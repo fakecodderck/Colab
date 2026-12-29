@@ -58,7 +58,7 @@ export function NewRuntimeModal({ open, onClose, onCreate }: NewRuntimeModalProp
       aria-modal="true"
       aria-labelledby="new-runtime-title"
     >
-      <div className="w-full max-w-lg rounded-lg border border-slate-800 bg-[#111827] p-5">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-800 bg-[#111827] p-4 sm:p-5">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <Cpu className="h-4 w-4 text-amber-400" />

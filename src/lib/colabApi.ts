@@ -4,6 +4,9 @@ import type {
   ColabStatePayload,
   GitHubFetchedNotebook,
   GitHubInspectResponse,
+  McpScope,
+  McpStatusPayload,
+  McpTokenSummary,
   NotebookRunState,
   RuntimeSession,
 } from '../types';
@@ -182,6 +185,44 @@ export function fetchGitHubNotebook(rawUrl: string): Promise<GitHubFetchedNotebo
     method: 'POST',
     body: JSON.stringify({ rawUrl }),
   });
+}
+
+export function fetchMcpStatus(): Promise<McpStatusPayload> {
+  return apiRequest<McpStatusPayload>('/api/mcp/status');
+}
+
+export function updateMcpConfig(payload: {
+  enabled?: boolean;
+  toolName?: string;
+  toolEnabled?: boolean;
+}): Promise<McpStatusPayload> {
+  return apiRequest<McpStatusPayload>('/api/mcp/config', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createMcpToken(payload: {
+  name: string;
+  scopes: McpScope[];
+}): Promise<{ token: string; summary: McpTokenSummary; status: McpStatusPayload }> {
+  return apiRequest<{ token: string; summary: McpTokenSummary; status: McpStatusPayload }>(
+    '/api/mcp/tokens',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function revokeMcpToken(tokenId: string): Promise<McpStatusPayload> {
+  return apiRequest<McpStatusPayload>(`/api/mcp/tokens/${encodeURIComponent(tokenId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function clearMcpActivity(): Promise<McpStatusPayload> {
+  return apiRequest<McpStatusPayload>('/api/mcp/activity', { method: 'DELETE' });
 }
 
 export function formatBytes(bytes: number): string {

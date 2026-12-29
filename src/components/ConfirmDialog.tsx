@@ -30,7 +30,7 @@ export function ConfirmDialog({
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
     >
-      <div className="w-full max-w-md rounded-lg border border-slate-800 bg-[#111827] p-5">
+      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-lg border border-slate-800 bg-[#111827] p-4 sm:p-5">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <AlertTriangle

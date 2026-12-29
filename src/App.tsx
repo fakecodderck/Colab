@@ -14,6 +14,10 @@ import type {
   EnvVarEntry,
   GitHubFetchedNotebook,
   LogEntry,
+  McpActivityEntry,
+  McpScope,
+  McpStatusPayload,
+  McpTokenSummary,
   NavSection,
   NotebookItem,
   NotebookRunConfig,
@@ -32,20 +36,25 @@ import {
   saveNotebookToDrive,
 } from './lib/drive';
 import {
+  clearMcpActivity,
   clearRunHistory,
   clearServerLogs,
+  createMcpToken,
   createRuntime,
   disconnectColabCliAuth,
   fetchColabState,
   fetchColabUsage,
+  fetchMcpStatus,
   probeColabBridge,
   restartRuntimeKernel,
+  revokeMcpToken,
   runNotebookCell,
   startNotebookExecution,
   stopNotebookCell,
   stopNotebookExecution,
   stopRuntime,
   syncColabSessions,
+  updateMcpConfig,
 } from './lib/colabApi';
 import {
   DEFAULT_NOTEBOOK_CONFIG,
@@ -76,6 +85,7 @@ import { NotebooksView } from './views/NotebooksView';
 import { RunsView } from './views/RunsView';
 import { RuntimesView } from './views/RuntimesView';
 import { LogsView } from './views/LogsView';
+import { McpView } from './views/McpView';
 
 const SECTION_TITLES: Record<NavSection, string> = {
   dashboard: 'Dashboard',
@@ -83,6 +93,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   runs: 'Recent Runs',
   runtimes: 'Runtimes',
   logs: 'Logs',
+  mcp: 'MCP Server',
 };
 
 interface PendingConfirm {
@@ -146,6 +157,8 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logSourceFilter, setLogSourceFilter] = useState<string | null>(null);
   const [usageInfo, setUsageInfo] = useState<ColabUsageInfo | null>(null);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusPayload | null>(null);
+  const [loadingMcp, setLoadingMcp] = useState(false);
 
   // Modals & Toasts
   const [githubModalOpen, setGithubModalOpen] = useState(false);
@@ -263,6 +276,18 @@ export default function App() {
       })
       .catch(() => {
         // SSE will retry
+      });
+
+    setLoadingMcp(true);
+    fetchMcpStatus()
+      .then((status) => {
+        if (!closed) setMcpStatus(status);
+      })
+      .catch(() => {
+        // ignore until opened or refreshed
+      })
+      .finally(() => {
+        if (!closed) setLoadingMcp(false);
       });
 
     const source = new EventSource('/api/colab/stream');
@@ -384,6 +409,31 @@ export default function App() {
 
     source.addEventListener('logs_cleared', () => {
       setLogs([]);
+    });
+
+    source.addEventListener('mcp_status', (ev) => {
+      try {
+        const nextStatus = JSON.parse((ev as MessageEvent).data) as McpStatusPayload;
+        setMcpStatus(nextStatus);
+      } catch {
+        // ignore
+      }
+    });
+
+    source.addEventListener('mcp_activity', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as McpActivityEntry;
+        setMcpStatus((prev) => {
+          if (!prev) return prev;
+          if (prev.activity.some((a) => a.id === entry.id)) return prev;
+          return {
+            ...prev,
+            activity: [entry, ...prev.activity].slice(0, 80),
+          };
+        });
+      } catch {
+        // ignore
+      }
     });
 
     return () => {
@@ -972,6 +1022,66 @@ export default function App() {
     }
   };
 
+  const handleToggleMcpEnabled = async (enabled: boolean) => {
+    try {
+      const next = await updateMcpConfig({ enabled });
+      setMcpStatus(next);
+      showToast(enabled ? 'MCP server enabled' : 'MCP server paused');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update MCP server.';
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleToggleMcpTool = async (toolName: string, enabled: boolean) => {
+    try {
+      const next = await updateMcpConfig({ toolName, toolEnabled: enabled });
+      setMcpStatus(next);
+      showToast(`${toolName} ${enabled ? 'enabled' : 'disabled'}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update MCP tool.';
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleCreateMcpToken = async (
+    name: string,
+    scopes: McpScope[]
+  ): Promise<{ token: string; summary: McpTokenSummary } | null> => {
+    try {
+      const res = await createMcpToken({ name, scopes });
+      setMcpStatus(res.status);
+      showToast(`Created access key "${res.summary.name}"`);
+      return { token: res.token, summary: res.summary };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create access key.';
+      showToast(msg, 'error');
+      return null;
+    }
+  };
+
+  const handleRevokeMcpToken = async (tokenId: string) => {
+    try {
+      const next = await revokeMcpToken(tokenId);
+      setMcpStatus(next);
+      showToast('Access key revoked');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to revoke access key.';
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleClearMcpActivity = async () => {
+    try {
+      const next = await clearMcpActivity();
+      setMcpStatus(next);
+      showToast('Cleared MCP activity log');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to clear MCP activity.';
+      showToast(msg, 'error');
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#0B1120] text-slate-200">
       <Sidebar
@@ -988,14 +1098,14 @@ export default function App() {
       />
 
       {/* Main Content Wrapper */}
-      <div className="flex min-h-screen flex-col lg:pl-60">
+      <div className="flex min-h-screen min-w-0 flex-col lg:pl-60">
         {/* Minimal Top Header — NO navigation tabs */}
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-800/90 bg-[#0B1120]/95 px-5 backdrop-blur-sm lg:px-6">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-2.5 border-b border-slate-800/90 bg-[#0B1120]/95 px-3.5 backdrop-blur-sm sm:gap-4 sm:px-5 lg:px-6">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:hidden"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-slate-300 hover:bg-slate-800 hover:text-slate-100 lg:hidden"
               aria-label="Open navigation menu"
             >
               <Menu className="h-5 w-5" />
@@ -1011,30 +1121,37 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {(activeSection === 'dashboard' || activeSection === 'notebooks') && (
               <>
                 <button
                   type="button"
                   onClick={handleOpenGlobalEnv}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  aria-label="Global Environment Variables"
+                  title="Global Environment Variables"
+                  className={`inline-flex h-9 sm:h-auto items-center gap-1.5 rounded-md border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     globalEnvs.length > 0
                       ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
                       : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-800 hover:text-white'
                   }`}
                 >
-                  <Globe className="h-3.5 w-3.5" />
-                  <span className="font-mono">
+                  <Globe className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline font-mono">
                     {globalEnvs.length > 0 ? `Global Env (${globalEnvs.length})` : 'Global Env'}
                   </span>
+                  {globalEnvs.length > 0 && (
+                    <span className="sm:hidden font-mono tabular-nums">{globalEnvs.length}</span>
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setGithubModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 hover:text-white whitespace-nowrap shrink-0"
+                  aria-label="Import GitHub Notebook"
+                  title="Import GitHub Notebook"
+                  className="inline-flex h-9 sm:h-auto items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 hover:text-white whitespace-nowrap shrink-0"
                 >
-                  <FolderGit2 className="h-3.5 w-3.5" />
-                  <span>Import GitHub</span>
+                  <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Import GitHub</span>
                 </button>
               </>
             )}
@@ -1043,27 +1160,29 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setCliAuthModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+                  className="inline-flex h-9 sm:h-auto items-center gap-1.5 rounded-md bg-amber-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
                 >
-                  <Terminal className="h-3.5 w-3.5" />
-                  <span>Connect Colab CLI</span>
+                  <Terminal className="h-3.5 w-3.5 shrink-0" />
+                  <span className="sm:hidden">Connect</span>
+                  <span className="hidden sm:inline">Connect Colab CLI</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => setRuntimeModalOpen(true)}
                   disabled={bridge.mode !== 'cli'}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  className="inline-flex h-9 sm:h-auto items-center gap-1.5 rounded-md bg-amber-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>New Runtime</span>
+                  <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <span className="sm:hidden">Runtime</span>
+                  <span className="hidden sm:inline">New Runtime</span>
                 </button>
               ))}
           </div>
         </header>
 
         {/* Active Section Viewport */}
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-5 lg:p-6">
+        <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-3.5 sm:p-5 lg:p-6">
           {activeSection === 'dashboard' && (
             <DashboardView
               bridgeMode={bridge.mode}
@@ -1168,6 +1287,19 @@ export default function App() {
               onClearLogs={handleClearLogs}
             />
           )}
+
+          {activeSection === 'mcp' && (
+            <McpView
+              status={mcpStatus}
+              loading={loadingMcp}
+              onToggleEnabled={handleToggleMcpEnabled}
+              onToggleTool={handleToggleMcpTool}
+              onCreateToken={handleCreateMcpToken}
+              onRevokeToken={handleRevokeMcpToken}
+              onClearActivity={handleClearMcpActivity}
+              onNotify={showToast}
+            />
+          )}
         </main>
       </div>
 
@@ -1226,14 +1358,14 @@ export default function App() {
 
       {/* Unobtrusive Toast */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-md border border-slate-700 bg-[#111827] px-4 py-2.5 text-xs text-slate-100">
-          <span className={toast.kind === 'error' ? 'text-red-400' : 'text-slate-200'}>
+        <div className="fixed bottom-4 left-4 right-4 z-50 flex items-center justify-between gap-3 rounded-md border border-slate-700 bg-[#111827] px-4 py-2.5 text-xs text-slate-100 sm:left-auto sm:right-5 sm:max-w-sm">
+          <span className={`min-w-0 break-words ${toast.kind === 'error' ? 'text-red-400' : 'text-slate-200'}`}>
             {toast.text}
           </span>
           <button
             type="button"
             onClick={() => setToast(null)}
-            className="text-slate-500 hover:text-slate-200"
+            className="shrink-0 p-1 text-slate-500 hover:text-slate-200"
             aria-label="Dismiss notification"
           >
             <X className="h-3.5 w-3.5" />

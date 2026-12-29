@@ -59,7 +59,7 @@ export function RuntimeFilesModal({ runtime, onClose }: RuntimeFilesModalProps) 
       aria-modal="true"
       aria-labelledby="runtime-files-title"
     >
-      <div className="w-full max-w-lg rounded-lg border border-slate-800 bg-[#111827] p-5">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-800 bg-[#111827] p-4 sm:p-5">
         <div className="flex items-center justify-between gap-4">
           <div className="flex min-w-0 items-center gap-2">
             <Folder className="h-4 w-4 shrink-0 text-amber-400" />

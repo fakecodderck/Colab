@@ -183,13 +183,13 @@ export function NotebookCellRunner({
       aria-label={`Cell inspector for ${notebook.name}`}
     >
       {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      <div className="flex flex-col items-stretch gap-3 border-b border-slate-800 px-3.5 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Code2 className="h-4 w-4 shrink-0 text-amber-400" />
           <h2 className="truncate font-mono text-sm font-semibold text-slate-100">
             {notebook.name}
           </h2>
-          <div className="flex items-center gap-1.5 font-mono text-xs text-slate-400 tabular-nums">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-slate-400 tabular-nums">
             <span>
               {loadingCells ? 'Detecting cells...' : `${totalCells} code ${totalCells === 1 ? 'cell' : 'cells'} detected`}
             </span>
@@ -210,12 +210,12 @@ export function NotebookCellRunner({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:shrink-0">
           <select
             value={selectedRuntimeId}
             disabled={isNotebookRunning || bridgeMode !== 'cli'}
             onChange={(e) => onRuntimeChange(e.target.value)}
-            className="rounded-md border border-slate-700 bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+            className="min-w-0 flex-1 max-w-full rounded-md border border-slate-700 bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none disabled:opacity-50 sm:flex-initial"
             aria-label="Select runtime for cell execution"
           >
             {bridgeMode !== 'cli' ? (
@@ -307,9 +307,9 @@ export function NotebookCellRunner({
       <div className="grid grid-cols-1 divide-y divide-slate-800 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
         {/* Cells Column */}
         <div className="flex flex-col lg:col-span-7">
-          <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0E1525] px-4 py-2 text-xs text-slate-400">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0E1525] px-3.5 py-2 text-xs text-slate-400 sm:px-4">
             <span>Notebook Cells</span>
-            <span className="font-mono text-[11px] text-slate-500">
+            <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
               Click any cell to run, stop, or inspect its output
             </span>
           </div>
@@ -344,11 +344,11 @@ export function NotebookCellRunner({
                 return (
                   <div
                     key={cellIdx}
-                    className={`px-4 py-2.5 transition-colors ${
+                    className={`px-3.5 py-2.5 transition-colors sm:px-4 ${
                       isSelected ? 'bg-slate-800/45' : 'hover:bg-slate-800/20'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                       <button
                         type="button"
                         onClick={() => toggleExpand(cellIdx)}
@@ -367,9 +367,9 @@ export function NotebookCellRunner({
                         </span>
                       </button>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center justify-end gap-2 pl-5 sm:shrink-0 sm:pl-0">
                         <span
-                          className={`font-mono text-[11px] tabular-nums whitespace-nowrap ${statusMeta.className}`}
+                          className={`mr-auto font-mono text-[11px] tabular-nums whitespace-nowrap sm:mr-0 ${statusMeta.className}`}
                         >
                           {isStartingThis ? 'Starting...' : statusMeta.text}
                         </span>
@@ -425,8 +425,8 @@ export function NotebookCellRunner({
                     </div>
 
                     {isExpanded && (
-                      <div className="mt-2.5 ml-5 overflow-x-auto rounded-md border border-slate-800/90 bg-[#080D18] p-3">
-                        <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-slate-500">
+                      <div className="mt-2.5 ml-0 overflow-x-auto rounded-md border border-slate-800/90 bg-[#080D18] p-3 sm:ml-5">
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-500">
                           <span>
                             Cell {cellIdx} of {totalCells} · {lineCount}{' '}
                             {lineCount === 1 ? 'line' : 'lines'}
@@ -448,9 +448,9 @@ export function NotebookCellRunner({
         </div>
 
         {/* Right Column: Scoped Cell / Notebook Log Box */}
-        <div className="flex flex-col lg:col-span-5">
-          <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0E1525] px-4 py-1.5">
-            <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B1120] p-0.5">
+        <div className="flex min-w-0 flex-col lg:col-span-5">
+          <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0E1525] px-3.5 py-1.5 sm:px-4">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-md border border-slate-800 bg-[#0B1120] p-0.5">
               <button
                 type="button"
                 onClick={() => setLogScope('all')}

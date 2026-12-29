@@ -1,4 +1,4 @@
-export type NavSection = 'dashboard' | 'notebooks' | 'runs' | 'runtimes' | 'logs';
+export type NavSection = 'dashboard' | 'notebooks' | 'runs' | 'runtimes' | 'logs' | 'mcp';
 
 export type AcceleratorType =
   | 'CPU'
@@ -179,4 +179,48 @@ export interface GitHubFetchedNotebook {
   codeCells: string[];
   sizeBytes: number;
   rawJson: string;
+}
+
+export type McpScope = 'read' | 'runtime' | 'execute';
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  scope: McpScope;
+  enabled: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpTokenSummary {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: McpScope[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  callCount: number;
+  source: 'dashboard' | 'env' | 'oauth';
+  expiresAt?: string | null;
+}
+
+export interface McpActivityEntry {
+  id: string;
+  timestamp: string;
+  tokenName: string;
+  method: string;
+  toolName: string | null;
+  status: 'ok' | 'error' | 'denied';
+  durationMs: number;
+  summary: string;
+}
+
+export interface McpStatusPayload {
+  enabled: boolean;
+  endpointPath: string;
+  protocolVersions: string[];
+  envKeyConfigured: boolean;
+  tools: McpToolDefinition[];
+  tokens: McpTokenSummary[];
+  activity: McpActivityEntry[];
+  totalCalls: number;
 }

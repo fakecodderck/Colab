@@ -174,7 +174,7 @@ export function LogConsoleBox({
       aria-label={title}
     >
       {/* Box Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2.5 sm:gap-2.5 sm:px-4 sm:py-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <Terminal className="h-4 w-4 shrink-0 text-amber-400" />
           <h2 className="truncate text-sm font-semibold text-slate-100">{title}</h2>
@@ -311,26 +311,26 @@ export function LogConsoleBox({
 
       {/* Integrated Compact Filter Bar */}
       {showToolbar && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0E1525] px-4 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+        <div className="flex flex-col items-stretch gap-2 border-b border-slate-800/80 bg-[#0E1525] px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
+          <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="relative w-full sm:w-auto">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter output..."
-                className="w-44 rounded-md border border-slate-800 bg-[#0B1120] py-1 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none sm:w-52"
+                className="w-full rounded-md border border-slate-800 bg-[#0B1120] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none sm:w-52 sm:py-1"
               />
             </div>
 
-            <div className="flex items-center rounded-md border border-slate-800 bg-[#0B1120] p-0.5">
+            <div className="flex max-w-full items-center self-start overflow-x-auto rounded-md border border-slate-800 bg-[#0B1120] p-0.5">
               {LEVEL_FILTERS.map((lvl) => (
                 <button
                   key={lvl.id}
                   type="button"
                   onClick={() => setLevelFilter(lvl.id)}
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 sm:py-0.5 ${
                     levelFilter === lvl.id
                       ? 'bg-slate-800 text-slate-100'
                       : 'text-slate-400 hover:text-slate-200'
@@ -345,7 +345,7 @@ export function LogConsoleBox({
               <select
                 value={activeSource}
                 onChange={(e) => setActiveSource(e.target.value)}
-                className="max-w-[180px] rounded-md border border-slate-800 bg-[#0B1120] px-2.5 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none"
+                className="w-full rounded-md border border-slate-800 bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none sm:w-auto sm:max-w-[180px] sm:py-1"
                 aria-label="Filter by source"
               >
                 <option value="all">All sources</option>
@@ -385,28 +385,28 @@ export function LogConsoleBox({
       {/* Bounded Scrollable Console Viewport */}
       <div
         ref={scrollContainerRef}
-        className={`${HEIGHT_CLASSES[boxHeight]} overflow-y-auto overflow-x-auto bg-[#080D18] px-3.5 py-3 font-mono text-[11.5px] leading-relaxed`}
+        className={`${HEIGHT_CLASSES[boxHeight]} overflow-y-auto overflow-x-auto bg-[#080D18] px-2.5 py-2.5 font-mono text-[11px] leading-relaxed sm:px-3.5 sm:py-3 sm:text-[11.5px]`}
       >
         {filteredLogs.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-xs text-slate-500">
+          <div className="flex h-full items-center justify-center px-3 text-center text-xs text-slate-500">
             {logs.length === 0
               ? 'No logs recorded yet. Start a notebook or runtime to view live output.'
               : 'No log entries match the active filter.'}
           </div>
         ) : (
-          <div className="space-y-0.5">
+          <div className="space-y-1 sm:space-y-0.5">
             {filteredLogs.map((entry, idx) => (
               <div
                 key={entry.id}
-                className="flex items-start gap-2.5 rounded px-1.5 py-0.5 transition-colors hover:bg-slate-900/80"
+                className="flex flex-wrap items-start gap-x-2 gap-y-0.5 rounded px-1.5 py-0.5 transition-colors hover:bg-slate-900/80 sm:flex-nowrap sm:gap-2.5"
               >
-                <span className="w-6 shrink-0 select-none text-right text-[10.5px] text-slate-600 tabular-nums">
+                <span className="hidden w-6 shrink-0 select-none text-right text-[10.5px] text-slate-600 tabular-nums sm:inline-block">
                   {idx + 1}
                 </span>
                 <span className="shrink-0 text-slate-500 tabular-nums">
                   {formatTimestamp(entry.timestamp)}
                 </span>
-                <span className={`w-12 shrink-0 uppercase ${LEVEL_STYLES[entry.level]}`}>
+                <span className={`shrink-0 uppercase sm:w-12 ${LEVEL_STYLES[entry.level]}`}>
                   {entry.level}
                 </span>
                 <span
@@ -422,7 +422,7 @@ export function LogConsoleBox({
                     : entry.notebookName || entry.runtimeName || 'system'}
                 </span>
                 <span
-                  className={`min-w-0 flex-1 text-slate-200 ${
+                  className={`w-full min-w-0 text-slate-200 sm:w-auto sm:flex-1 ${
                     wrapLines ? 'break-words whitespace-pre-wrap' : 'whitespace-pre'
                   }`}
                 >

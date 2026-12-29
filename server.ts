@@ -17,6 +17,11 @@ import type {
   GitHubDiscoveredFile,
   LogEntry,
   LogLevel,
+  McpActivityEntry,
+  McpScope,
+  McpStatusPayload,
+  McpTokenSummary,
+  McpToolDefinition,
   NotebookRunState,
   RunHistoryEntry,
   RuntimeSession,
@@ -1061,6 +1066,7 @@ async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '12mb' }));
+  app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -3120,6 +3126,2144 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch notebook from GitHub.';
       res.status(400).json({ error: msg });
+    }
+  });
+
+  // =========================================================================
+  // Model Context Protocol (MCP) Server — Streamable HTTP (JSON-RPC 2.0)
+  // =========================================================================
+  const MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
+  const MCP_VALID_SCOPES: McpScope[] = ['read', 'runtime', 'execute'];
+  const MAX_MCP_ACTIVITY = 150;
+  const MAX_MCP_CODE_BYTES = 128 * 1024;
+  const MAX_MCP_OUTPUT_BYTES = 24 * 1024;
+
+  interface StoredMcpToken {
+    id: string;
+    name: string;
+    prefix: string;
+    hash: Buffer;
+    scopes: McpScope[];
+    createdAt: string;
+    lastUsedAt: string | null;
+    callCount: number;
+    source: 'dashboard' | 'oauth';
+    expiresAt: number | null;
+  }
+
+  interface StoredOAuthClient {
+    clientId: string;
+    clientSecretHash: Buffer | null;
+    clientName: string;
+    redirectUris: string[];
+    tokenEndpointAuthMethod: 'none' | 'client_secret_post';
+    createdAt: number;
+  }
+
+  interface StoredOAuthCode {
+    codeHash: Buffer;
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    scopes: McpScope[];
+    clientName: string;
+    expiresAt: number;
+  }
+
+  const MAX_OAUTH_CLIENTS = 100;
+  const MAX_OAUTH_CODES = 200;
+  const OAUTH_CODE_TTL_MS = 5 * 60 * 1000;
+  const OAUTH_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+  const oauthClients = new Map<string, StoredOAuthClient>();
+  const oauthCodes = new Map<string, StoredOAuthCode>();
+
+  let mcpEnabled = true;
+  let mcpTotalCalls = 0;
+  const mcpDisabledTools = new Set<string>();
+  const mcpTokens = new Map<string, StoredMcpToken>();
+  const mcpActivity: McpActivityEntry[] = [];
+  let envTokenCallCount = 0;
+  let envTokenLastUsedAt: string | null = null;
+  const mcpSessions = new Map<string, { createdAt: string; tokenId: string }>();
+
+  interface McpToolSpec {
+    name: string;
+    description: string;
+    scope: McpScope;
+    inputSchema: Record<string, unknown>;
+    handler: (args: Record<string, unknown>) => Promise<unknown>;
+  }
+
+  function sha256Buffer(value: string): Buffer {
+    return crypto.createHash('sha256').update(value, 'utf8').digest();
+  }
+
+  function safeHashEquals(a: Buffer, b: Buffer): boolean {
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function truncateOutput(text: string, maxBytes = MAX_MCP_OUTPUT_BYTES): string {
+    const clean = stripAnsi(text);
+    const buf = Buffer.from(clean, 'utf8');
+    if (buf.length <= maxBytes) return clean;
+    return `${buf.subarray(0, maxBytes).toString('utf8')}\n...[truncated]`;
+  }
+
+  function findActiveRuntime(runtimeOrName: string): RuntimeSession | undefined {
+    const trimmed = runtimeOrName.trim();
+    if (!trimmed) return undefined;
+    const direct = runtimes.get(trimmed);
+    if (direct && direct.status !== 'stopped') return direct;
+    const byCliId = runtimes.get(`cli-${trimmed}`);
+    if (byCliId && byCliId.status !== 'stopped') return byCliId;
+    for (const rt of runtimes.values()) {
+      if (rt.name === trimmed && rt.status !== 'stopped') return rt;
+    }
+    return undefined;
+  }
+
+  function assertBridgeReady(): void {
+    if (bridgeInfo.mode !== 'cli') {
+      throw new Error(
+        bridgeInfo.mode === 'cli_unauthenticated'
+          ? 'google-colab-cli is not connected. Sign in via Connect Colab CLI first.'
+          : 'google-colab-cli is not available on this server.'
+      );
+    }
+  }
+
+  async function runTempNotebookViaCli(
+    session: RuntimeSession,
+    cells: string[],
+    opts: {
+      timeoutSeconds: number;
+      notebookId: string;
+      notebookName: string;
+      cellIndex?: number | null;
+    }
+  ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; durationMs: number }> {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colabcontrol-mcp-'));
+    fs.chmodSync(tmpDir, 0o700);
+    const tmpNbPath = path.join(tmpDir, 'mcp_exec.ipynb');
+    const nbPayload = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {
+        kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' },
+        language_info: { name: 'python' },
+      },
+      cells: cells.map((source, idx) => ({
+        cell_type: 'code',
+        id: `mcp-cell-${idx + 1}`,
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source,
+      })),
+    };
+    fs.writeFileSync(tmpNbPath, JSON.stringify(nbPayload), { mode: 0o600 });
+
+    const startMs = Date.now();
+    const { child, cleanup } = spawnColabCli([
+      'exec',
+      '-s',
+      session.name,
+      '-f',
+      tmpNbPath,
+      '--timeout',
+      String(opts.timeoutSeconds),
+    ]);
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const killTimer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGINT');
+      setTimeout(() => {
+        if (!child.killed) child.kill('SIGTERM');
+      }, 600);
+    }, (opts.timeoutSeconds + 5) * 1000);
+
+    activeExecutions.set(opts.notebookId, {
+      abort: () => {
+        child.kill('SIGINT');
+        setTimeout(() => {
+          if (!child.killed) child.kill('SIGTERM');
+        }, 600);
+      },
+    });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (Buffer.byteLength(stdout, 'utf8') < MAX_MCP_OUTPUT_BYTES * 2) {
+        stdout += text;
+      }
+      const lines = stripAnsi(text)
+        .split(/\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0);
+      for (const rawLine of lines) {
+        if (
+          rawLine.includes('Saving notebook with outputs to') ||
+          rawLine.includes("Parsing notebook '")
+        ) {
+          continue;
+        }
+        appendLog('stdout', rawLine, {
+          runtimeId: session.id,
+          runtimeName: session.name,
+          notebookId: opts.notebookId,
+          notebookName: opts.notebookName,
+          cellIndex: opts.cellIndex ?? null,
+        });
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (Buffer.byteLength(stderr, 'utf8') < MAX_MCP_OUTPUT_BYTES * 2) {
+        stderr += text;
+      }
+      const lines = stripAnsi(text)
+        .split(/\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0);
+      for (const rawLine of lines) {
+        appendLog('error', rawLine, {
+          runtimeId: session.id,
+          runtimeName: session.name,
+          notebookId: opts.notebookId,
+          notebookName: opts.notebookName,
+          cellIndex: opts.cellIndex ?? null,
+        });
+      }
+    });
+
+    return await new Promise((resolve) => {
+      const finish = (code: number | null) => {
+        clearTimeout(killTimer);
+        activeExecutions.delete(opts.notebookId);
+        cleanup();
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+        resolve({
+          exitCode: code,
+          stdout: truncateOutput(stdout),
+          stderr: truncateOutput(stderr),
+          timedOut,
+          durationMs: Date.now() - startMs,
+        });
+      };
+
+      child.once('error', (err) => {
+        stderr += `\n${err.message}`;
+        finish(1);
+      });
+      child.once('close', (code) => {
+        finish(code);
+      });
+    });
+  }
+
+  const MCP_TOOLS: McpToolSpec[] = [
+    {
+      name: 'get_bridge_status',
+      description: 'Return ColabControl CLI bridge connection state, version, account, and active counts.',
+      scope: 'read',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: async () => ({
+        bridge: { ...bridgeInfo },
+        activeRuntimes: Array.from(runtimes.values()).filter((r) => r.status !== 'stopped').length,
+        runningNotebooks: Array.from(runs.values()).filter((r) => r.status === 'running').length,
+      }),
+    },
+    {
+      name: 'list_runtimes',
+      description: 'List active Google Colab runtimes managed by ColabControl with hardware specs and latest telemetry.',
+      scope: 'read',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: async () => ({
+        runtimes: Array.from(runtimes.values()).map((rt) => ({
+          id: rt.id,
+          name: rt.name,
+          accelerator: rt.accelerator,
+          status: rt.status,
+          startedAt: rt.startedAt,
+          activeNotebookId: rt.activeNotebookId,
+          activeNotebookName: rt.activeNotebookName,
+          specs: rt.specs,
+          latestTelemetry: rt.latestTelemetry,
+        })),
+      }),
+    },
+    {
+      name: 'sync_sessions',
+      description: 'Refresh live Google Colab runtime sessions directly from google-colab-cli.',
+      scope: 'runtime',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: async () => {
+        assertBridgeReady();
+        const synced = await syncRealColabSessions();
+        return { count: synced.length, runtimes: synced };
+      },
+    },
+    {
+      name: 'get_usage',
+      description: 'Fetch Google Colab compute-unit usage and quota output from google-colab-cli.',
+      scope: 'read',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: async () => {
+        assertBridgeReady();
+        const { stdout } = await execColabCli(['usage'], 15000);
+        return { raw: stripAnsi(stdout).trim(), fetchedAt: new Date().toISOString() };
+      },
+    },
+    {
+      name: 'list_runtime_files',
+      description: 'List files inside a remote Colab runtime directory via colab ls.',
+      scope: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+          path: { type: 'string', description: 'Remote path relative to root (default: content).' },
+        },
+        required: ['runtime'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        assertBridgeReady();
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        const rawPath = typeof args.path === 'string' ? args.path.trim() : 'content';
+        const safePath = rawPath.replace(/^\/+/, '') || 'content';
+        if (!/^[A-Za-z0-9._\-\/]{1,120}$/.test(safePath) || safePath.includes('..')) {
+          throw new Error('Invalid remote path.');
+        }
+        const { stdout } = await execColabCli(['ls', '-s', session.name, safePath], 20000);
+        const entries = stripAnsi(stdout)
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && !line.startsWith('[colab]'));
+        return { runtime: session.name, path: safePath, entries };
+      },
+    },
+    {
+      name: 'get_run_history',
+      description: 'Return recent notebook and code execution history (env variable keys only, never secret values).',
+      scope: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Max entries to return (1-100, default: 20).' },
+        },
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const limit = Math.min(100, Math.max(1, Number(args.limit) || 20));
+        return { runs: runHistory.slice(0, limit) };
+      },
+    },
+    {
+      name: 'get_logs',
+      description: 'Retrieve recent execution and CLI logs with optional level or notebook filter.',
+      scope: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          level: {
+            type: 'string',
+            enum: ['info', 'stdout', 'warning', 'error', 'cli'],
+            description: 'Optional log level filter.',
+          },
+          runtime: { type: 'string', description: 'Optional runtime name filter.' },
+          notebookName: { type: 'string', description: 'Optional notebook name filter.' },
+          limit: { type: 'number', description: 'Max log lines to return (1-200, default: 50).' },
+        },
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const limit = Math.min(200, Math.max(1, Number(args.limit) || 50));
+        const level = typeof args.level === 'string' ? args.level : null;
+        const runtime = typeof args.runtime === 'string' ? args.runtime.trim() : null;
+        const notebookName = typeof args.notebookName === 'string' ? args.notebookName.trim() : null;
+        const filtered = logs.filter((entry) => {
+          if (level && entry.level !== level) return false;
+          if (runtime && entry.runtimeName !== runtime) return false;
+          if (notebookName && entry.notebookName !== notebookName) return false;
+          return true;
+        });
+        return { logs: filtered.slice(-limit) };
+      },
+    },
+    {
+      name: 'inspect_github_notebook',
+      description: 'Inspect a GitHub .ipynb URL or repository URL to list notebook files or preview code cell count.',
+      scope: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'GitHub file or repository URL.' },
+        },
+        required: ['url'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const url = typeof args.url === 'string' ? args.url.trim() : '';
+        if (!url) throw new Error('url is required.');
+        const target = validateAndParseGitHubUrl(url);
+        if (target.kind === 'raw_file') {
+          const fetched = await fetchValidatedNotebookFromRawUrl(target.rawUrl);
+          return {
+            kind: 'file',
+            fileName: target.fileName,
+            rawUrl: target.rawUrl,
+            blobUrl: target.blobUrl,
+            cellCount: fetched.cellCount,
+            sizeBytes: fetched.sizeBytes,
+            codeCellPreviews: fetched.codeCells.slice(0, 20).map((c, idx) => ({
+              index: idx + 1,
+              preview: c.slice(0, 240),
+            })),
+          };
+        }
+        let branch = target.branch;
+        if (!branch) {
+          const repoRes = await fetch(
+            `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`,
+            {
+              headers: { 'User-Agent': 'ColabControl-MCP', Accept: 'application/vnd.github+json' },
+              redirect: 'error',
+            }
+          );
+          if (!repoRes.ok) throw new Error(`Could not access GitHub repository (HTTP ${repoRes.status}).`);
+          const repoJson = (await repoRes.json()) as { default_branch?: string };
+          branch = repoJson.default_branch || 'main';
+        }
+        const treeRes = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+          {
+            headers: { 'User-Agent': 'ColabControl-MCP', Accept: 'application/vnd.github+json' },
+            redirect: 'error',
+          }
+        );
+        if (!treeRes.ok) throw new Error(`Could not list repository files (HTTP ${treeRes.status}).`);
+        const treeJson = (await treeRes.json()) as {
+          tree?: Array<{ path?: string; type?: string; size?: number }>;
+        };
+        const prefix = target.subpath ? `${target.subpath.replace(/\/+$/, '')}/` : '';
+        const files = (treeJson.tree ?? [])
+          .filter(
+            (item) =>
+              item.type === 'blob' &&
+              item.path &&
+              item.path.toLowerCase().endsWith('.ipynb') &&
+              (!prefix || item.path.startsWith(prefix))
+          )
+          .slice(0, 40)
+          .map((item) => {
+            const itemPath = item.path!;
+            const encodedPath = itemPath.split('/').map(encodeURIComponent).join('/');
+            return {
+              name: itemPath.split('/').pop() || itemPath,
+              path: itemPath,
+              rawUrl: `https://raw.githubusercontent.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/${encodeURIComponent(branch!)}/${encodedPath}`,
+              size: item.size,
+            };
+          });
+        return { kind: 'repo', repoLabel: `${target.repoLabel} (${branch})`, files };
+      },
+    },
+    {
+      name: 'create_runtime',
+      description: 'Provision a new Google Colab runtime session (CPU, T4, L4, A100, H100, TPU_V5E1, or TPU_V6E1).',
+      scope: 'runtime',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description: 'Unique runtime name (letters, digits, dashes, underscores; max 40 chars).',
+          },
+          accelerator: {
+            type: 'string',
+            enum: Object.keys(ACCELERATOR_SPECS),
+            description: 'Compute accelerator (default: CPU).',
+          },
+        },
+        required: ['name'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        assertBridgeReady();
+        const rawName = typeof args.name === 'string' ? args.name.trim() : '';
+        if (!SESSION_NAME_REGEX.test(rawName)) {
+          throw new Error('Runtime name must start with alphanumeric and be 1-40 chars (letters, digits, _, -).');
+        }
+        const accRaw = typeof args.accelerator === 'string' ? args.accelerator.trim().toUpperCase() : 'CPU';
+        if (!(accRaw in ACCELERATOR_SPECS)) {
+          throw new Error(`Unsupported accelerator: ${accRaw}`);
+        }
+        if (runtimes.has(`cli-${rawName}`)) {
+          throw new Error(`Runtime "${rawName}" already exists.`);
+        }
+        const session = await provisionColabRuntime(rawName, accRaw as AcceleratorType);
+        return session;
+      },
+    },
+    {
+      name: 'stop_runtime',
+      description: 'Disconnect and delete an active Google Colab runtime session.',
+      scope: 'runtime',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+        },
+        required: ['runtime'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        await disconnectAndDeleteRuntime(session);
+        return { ok: true, deletedId: session.id, name: session.name };
+      },
+    },
+    {
+      name: 'restart_kernel',
+      description: 'Restart the Python kernel on a live Google Colab runtime without deleting the VM.',
+      scope: 'runtime',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+        },
+        required: ['runtime'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        assertBridgeReady();
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        const { stdout } = await execColabCli(['restart-kernel', '-s', session.name], 25000);
+        if (session.activeNotebookId) {
+          const handle = activeExecutions.get(session.activeNotebookId);
+          handle?.abort();
+          activeExecutions.delete(session.activeNotebookId);
+          const run = runs.get(session.activeNotebookId);
+          if (run && run.status === 'running') {
+            run.status = 'idle';
+            run.runningCellIndex = null;
+            broadcastEvent('run', run);
+            finalizeRunningHistoryForNotebook(session.activeNotebookId, 'idle');
+          }
+          session.activeNotebookId = null;
+          session.activeNotebookName = null;
+        }
+        session.status = 'ready';
+        broadcastEvent('runtime', session);
+        appendLog('info', `MCP restarted kernel on "${session.name}".`, {
+          runtimeId: session.id,
+          runtimeName: session.name,
+        });
+        return { ok: true, runtime: session.name, output: stripAnsi(stdout).trim() };
+      },
+    },
+    {
+      name: 'run_python_code',
+      description: 'Execute Python code on an active Google Colab runtime and return stdout, stderr, and exit code.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+          code: { type: 'string', description: 'Python code to execute.' },
+          timeoutSeconds: {
+            type: 'number',
+            description: 'Execution timeout in seconds (5-300, default: 60).',
+          },
+        },
+        required: ['runtime', 'code'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        assertBridgeReady();
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        if (session.status === 'busy') {
+          throw new Error(`Runtime "${session.name}" is currently busy.`);
+        }
+        const code = typeof args.code === 'string' ? args.code : '';
+        if (!code.trim()) throw new Error('code must be a non-empty string.');
+        if (Buffer.byteLength(code, 'utf8') > MAX_MCP_CODE_BYTES) {
+          throw new Error('code exceeds the 128 KB MCP execution limit.');
+        }
+        const timeoutSeconds = Math.min(300, Math.max(5, Number(args.timeoutSeconds) || 60));
+        const runNotebookId = `mcp-${crypto.randomBytes(6).toString('hex')}`;
+        const runNotebookName = `mcp-snippet-${session.name}.py`;
+        const startedAt = new Date().toISOString();
+
+        session.status = 'busy';
+        session.activeNotebookId = runNotebookId;
+        session.activeNotebookName = runNotebookName;
+        broadcastEvent('runtime', session);
+
+        appendLog('cli', `$ colab exec -s ${session.name} (MCP run_python_code)`, {
+          runtimeId: session.id,
+          runtimeName: session.name,
+          notebookId: runNotebookId,
+          notebookName: runNotebookName,
+        });
+
+        recordRunHistory({
+          runId: `run-${crypto.randomBytes(6).toString('hex')}`,
+          notebookId: runNotebookId,
+          notebookName: runNotebookName,
+          runtimeId: session.id,
+          runtimeName: session.name,
+          accelerator: session.accelerator,
+          status: 'running',
+          startedAt,
+          endedAt: null,
+          currentCell: 1,
+          totalCells: 1,
+          envKeys: [],
+          packages: [],
+          mountDrive: false,
+          exitCode: null,
+          errorMessage: null,
+        });
+
+        try {
+          const result = await runTempNotebookViaCli(session, [code], {
+            timeoutSeconds,
+            notebookId: runNotebookId,
+            notebookName: runNotebookName,
+            cellIndex: 1,
+          });
+          finalizeRunningHistoryForNotebook(
+            runNotebookId,
+            result.exitCode === 0 && !result.timedOut ? 'completed' : 'error',
+            result.exitCode,
+            result.timedOut ? `Timed out after ${timeoutSeconds}s` : null
+          );
+          return {
+            runtime: session.name,
+            notebookId: runNotebookId,
+            ...result,
+          };
+        } finally {
+          const currentSession = runtimes.get(session.id);
+          if (
+            currentSession &&
+            currentSession.activeNotebookId === runNotebookId &&
+            currentSession.status !== 'stopped'
+          ) {
+            currentSession.activeNotebookId = null;
+            currentSession.activeNotebookName = null;
+            currentSession.status = 'ready';
+            broadcastEvent('runtime', currentSession);
+          }
+        }
+      },
+    },
+    {
+      name: 'run_github_notebook',
+      description: 'Fetch a validated .ipynb notebook from GitHub and execute its code cells on an active Colab runtime.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+          url: { type: 'string', description: 'Direct GitHub .ipynb URL.' },
+          timeoutSeconds: {
+            type: 'number',
+            description: 'Execution timeout in seconds (10-300, default: 120).',
+          },
+        },
+        required: ['runtime', 'url'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        assertBridgeReady();
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        if (session.status === 'busy') {
+          throw new Error(`Runtime "${session.name}" is currently busy.`);
+        }
+        const url = typeof args.url === 'string' ? args.url.trim() : '';
+        const parsed = validateAndParseGitHubUrl(url);
+        if (parsed.kind !== 'raw_file') {
+          throw new Error('Provide a direct GitHub .ipynb file URL.');
+        }
+        const fetched = await fetchValidatedNotebookFromRawUrl(parsed.rawUrl);
+        if (fetched.codeCells.length === 0) {
+          throw new Error('Notebook contains no executable code cells.');
+        }
+        const timeoutSeconds = Math.min(300, Math.max(10, Number(args.timeoutSeconds) || 120));
+        const notebookId = `mcp-nb-${crypto.randomBytes(6).toString('hex')}`;
+        const startedAt = new Date().toISOString();
+        const cellStates: Record<number, CellExecutionState> = {};
+        for (let i = 1; i <= fetched.codeCells.length; i += 1) {
+          cellStates[i] = {
+            index: i,
+            status: 'queued',
+            startedAt: null,
+            endedAt: null,
+            exitCode: null,
+            errorMessage: null,
+          };
+        }
+        const runState: NotebookRunState = {
+          notebookId,
+          notebookName: parsed.fileName,
+          runtimeId: session.id,
+          status: 'running',
+          mode: 'all',
+          startedAt,
+          currentCell: 1,
+          totalCells: fetched.codeCells.length,
+          runningCellIndex: 1,
+          cellStates,
+        };
+        runs.set(notebookId, runState);
+        broadcastEvent('run', runState);
+
+        session.status = 'busy';
+        session.activeNotebookId = notebookId;
+        session.activeNotebookName = parsed.fileName;
+        broadcastEvent('runtime', session);
+
+        recordRunHistory({
+          runId: `run-${crypto.randomBytes(6).toString('hex')}`,
+          notebookId,
+          notebookName: parsed.fileName,
+          runtimeId: session.id,
+          runtimeName: session.name,
+          accelerator: session.accelerator,
+          status: 'running',
+          startedAt,
+          endedAt: null,
+          currentCell: 1,
+          totalCells: fetched.codeCells.length,
+          envKeys: [],
+          packages: [],
+          mountDrive: false,
+          exitCode: null,
+          errorMessage: null,
+        });
+
+        try {
+          const result = await runTempNotebookViaCli(session, fetched.codeCells, {
+            timeoutSeconds,
+            notebookId,
+            notebookName: parsed.fileName,
+          });
+          const ok = result.exitCode === 0 && !result.timedOut;
+          runState.status = ok ? 'completed' : 'error';
+          runState.runningCellIndex = null;
+          broadcastEvent('run', runState);
+          finalizeRunningHistoryForNotebook(
+            notebookId,
+            ok ? 'completed' : 'error',
+            result.exitCode,
+            result.timedOut ? `Timed out after ${timeoutSeconds}s` : null
+          );
+          return {
+            runtime: session.name,
+            notebookId,
+            fileName: parsed.fileName,
+            cellCount: fetched.codeCells.length,
+            ...result,
+          };
+        } finally {
+          const currentSession = runtimes.get(session.id);
+          if (
+            currentSession &&
+            currentSession.activeNotebookId === notebookId &&
+            currentSession.status !== 'stopped'
+          ) {
+            currentSession.activeNotebookId = null;
+            currentSession.activeNotebookName = null;
+            currentSession.status = 'ready';
+            broadcastEvent('runtime', currentSession);
+          }
+        }
+      },
+    },
+    {
+      name: 'stop_notebook_cell',
+      description: 'Interrupt the currently executing cell of a notebook while keeping its Colab runtime alive.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID of the running execution.' },
+        },
+        required: ['notebookId'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const notebookId = typeof args.notebookId === 'string' ? args.notebookId.trim() : '';
+        if (!notebookId) throw new Error('notebookId is required.');
+        const handle = activeExecutions.get(notebookId);
+        handle?.abort();
+        activeExecutions.delete(notebookId);
+        const run = runs.get(notebookId);
+        const session = run ? runtimes.get(run.runtimeId) : undefined;
+        if (run) {
+          const endedAt = new Date().toISOString();
+          const targetCell = run.runningCellIndex ?? run.currentCell ?? null;
+          run.status = 'idle';
+          run.runningCellIndex = null;
+          if (run.cellStates && targetCell && run.cellStates[targetCell]) {
+            run.cellStates[targetCell] = {
+              ...run.cellStates[targetCell],
+              status: 'stopped',
+              endedAt,
+            };
+          }
+          broadcastEvent('run', run);
+          finalizeRunningHistoryForNotebook(notebookId, 'idle');
+        }
+        if (session && session.activeNotebookId === notebookId && session.status !== 'stopped') {
+          session.activeNotebookId = null;
+          session.activeNotebookName = null;
+          session.status = 'ready';
+          broadcastEvent('runtime', session);
+        }
+        return { ok: true, notebookId, aborted: Boolean(handle) };
+      },
+    },
+    {
+      name: 'stop_notebook',
+      description: 'Stop a running notebook execution and disconnect/delete its Colab runtime.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID of the running execution.' },
+        },
+        required: ['notebookId'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const notebookId = typeof args.notebookId === 'string' ? args.notebookId.trim() : '';
+        if (!notebookId) throw new Error('notebookId is required.');
+        const handle = activeExecutions.get(notebookId);
+        handle?.abort();
+        activeExecutions.delete(notebookId);
+        const run = runs.get(notebookId);
+        const session = run ? runtimes.get(run.runtimeId) : undefined;
+        if (run) {
+          run.status = 'idle';
+          run.runningCellIndex = null;
+          broadcastEvent('run', run);
+          finalizeRunningHistoryForNotebook(notebookId, 'idle');
+        }
+        let deletedRuntimeId: string | null = null;
+        if (session && session.status !== 'stopped') {
+          deletedRuntimeId = session.id;
+          await disconnectAndDeleteRuntime(session);
+        }
+        return { ok: true, notebookId, deletedRuntimeId };
+      },
+    },
+    {
+      name: 'clear_logs',
+      description: 'Clear the in-memory ColabControl execution log buffer.',
+      scope: 'execute',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: async () => {
+        logs.length = 0;
+        broadcastEvent('logs_cleared', { ok: true });
+        return { ok: true };
+      },
+    },
+  ];
+
+  const MCP_RESOURCES = [
+    {
+      uri: 'colabcontrol://status',
+      name: 'Bridge Status',
+      description: 'Live google-colab-cli connection status and runtime summary.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'colabcontrol://runtimes',
+      name: 'Active Runtimes',
+      description: 'Current Google Colab runtime sessions and hardware specifications.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'colabcontrol://runs',
+      name: 'Recent Runs',
+      description: 'Recent notebook execution history (without secret env values).',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'colabcontrol://logs',
+      name: 'Execution Logs',
+      description: 'Latest 100 execution and CLI log entries.',
+      mimeType: 'application/json',
+    },
+  ];
+
+  function getMcpToolSummaries(): McpToolDefinition[] {
+    return MCP_TOOLS.map((t) => ({
+      name: t.name,
+      description: t.description,
+      scope: t.scope,
+      enabled: !mcpDisabledTools.has(t.name),
+      inputSchema: t.inputSchema,
+    }));
+  }
+
+  function getMcpTokenSummaries(): McpTokenSummary[] {
+    const list: McpTokenSummary[] = [];
+    const envKey = (process.env.MCP_API_KEY || '').trim();
+    if (envKey) {
+      list.push({
+        id: 'env-mcp-api-key',
+        name: 'MCP_API_KEY (Environment)',
+        prefix: `${envKey.slice(0, Math.min(8, envKey.length))}...`,
+        scopes: ['read', 'runtime', 'execute'],
+        createdAt: new Date(0).toISOString(),
+        lastUsedAt: envTokenLastUsedAt,
+        callCount: envTokenCallCount,
+        source: 'env',
+      });
+    }
+    for (const tok of mcpTokens.values()) {
+      if (tok.expiresAt && Date.now() >= tok.expiresAt) {
+        mcpTokens.delete(tok.id);
+        continue;
+      }
+      list.push({
+        id: tok.id,
+        name: tok.name,
+        prefix: tok.prefix,
+        scopes: [...tok.scopes],
+        createdAt: tok.createdAt,
+        lastUsedAt: tok.lastUsedAt,
+        callCount: tok.callCount,
+        source: tok.source,
+        expiresAt: tok.expiresAt ? new Date(tok.expiresAt).toISOString() : null,
+      });
+    }
+    return list.sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+  }
+
+  function getMcpStatusPayload(): McpStatusPayload {
+    return {
+      enabled: mcpEnabled,
+      endpointPath: '/api/mcp',
+      protocolVersions: MCP_PROTOCOL_VERSIONS,
+      envKeyConfigured: Boolean((process.env.MCP_API_KEY || '').trim()),
+      tools: getMcpToolSummaries(),
+      tokens: getMcpTokenSummaries(),
+      activity: mcpActivity.slice(0, 80),
+      totalCalls: mcpTotalCalls,
+    };
+  }
+
+  function recordMcpActivity(entry: Omit<McpActivityEntry, 'id' | 'timestamp'>): void {
+    const item: McpActivityEntry = {
+      id: `mcp-${crypto.randomBytes(6).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    mcpActivity.unshift(item);
+    if (mcpActivity.length > MAX_MCP_ACTIVITY) {
+      mcpActivity.length = MAX_MCP_ACTIVITY;
+    }
+    broadcastEvent('mcp_activity', item);
+  }
+
+  interface AuthenticatedMcpCaller {
+    id: string;
+    name: string;
+    scopes: McpScope[];
+    isEnv: boolean;
+  }
+
+  function verifyRawMcpToken(rawToken: string): AuthenticatedMcpCaller | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return null;
+    const candidateHash = sha256Buffer(trimmed);
+
+    const envKey = (process.env.MCP_API_KEY || '').trim();
+    if (envKey && safeHashEquals(candidateHash, sha256Buffer(envKey))) {
+      return {
+        id: 'env-mcp-api-key',
+        name: 'MCP_API_KEY (Env)',
+        scopes: ['read', 'runtime', 'execute'],
+        isEnv: true,
+      };
+    }
+
+    for (const stored of mcpTokens.values()) {
+      if (stored.expiresAt && Date.now() >= stored.expiresAt) {
+        mcpTokens.delete(stored.id);
+        continue;
+      }
+      if (safeHashEquals(candidateHash, stored.hash)) {
+        return {
+          id: stored.id,
+          name: stored.name,
+          scopes: stored.scopes,
+          isEnv: false,
+        };
+      }
+    }
+    return null;
+  }
+
+  function authenticateMcpRequest(req: Request): AuthenticatedMcpCaller | null {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return null;
+    }
+    return verifyRawMcpToken(authHeader.slice(7));
+  }
+
+  const SAFE_HOST_REGEX = /^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/;
+
+  function resolvePublicOrigin(req: Request): string {
+    const rawEnvUrl = (process.env.APP_URL || '').trim();
+    if (rawEnvUrl && !rawEnvUrl.includes('MY_APP_URL')) {
+      try {
+        const parsed = new URL(rawEnvUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return parsed.origin;
+        }
+      } catch {
+        // fallback to validated request headers
+      }
+    }
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = xfProto === 'https' || xfProto === 'http' ? xfProto : req.protocol === 'https' ? 'https' : 'http';
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+      .split(',')[0]
+      .trim();
+    const safeHost = SAFE_HOST_REGEX.test(rawHost) ? rawHost : 'localhost:3000';
+    return `${proto}://${safeHost}`;
+  }
+
+  function escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function isAllowedOAuthRedirectUri(uri: string): boolean {
+    try {
+      const parsed = new URL(uri);
+      if (parsed.username || parsed.password || parsed.hash) return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol === 'http:' &&
+        (host === 'localhost' || host === '127.0.0.1')
+      ) {
+        return true;
+      }
+      if (parsed.protocol !== 'https:') return false;
+      if (
+        host === 'chatgpt.com' ||
+        host.endsWith('.chatgpt.com') ||
+        host === 'chat.openai.com' ||
+        host === 'platform.openai.com' ||
+        host.endsWith('.openai.com') ||
+        host === 'oauth.pstmn.io'
+      ) {
+        return true;
+      }
+      // Allow HTTPS loopback/custom callback URIs registered via DCR (no private IP targets)
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        host === '169.254.169.254'
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function parseRequestedScopes(raw: string): McpScope[] {
+    const parts = raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const valid = Array.from(
+      new Set(parts.filter((s): s is McpScope => MCP_VALID_SCOPES.includes(s as McpScope)))
+    );
+    return valid.length > 0 ? valid : ['read', 'runtime', 'execute'];
+  }
+
+  function renderOAuthConsentPage(opts: {
+    clientId: string;
+    clientName: string;
+    redirectUri: string;
+    codeChallenge: string;
+    state: string;
+    scopes: McpScope[];
+    error?: string;
+  }): string {
+    const scopeList = opts.scopes
+      .map((s) => `<li style="margin:4px 0;color:#cbd5e1;font-family:monospace;">${escapeHtml(s)}</li>`)
+      .join('');
+    const errBlock = opts.error
+      ? `<div style="margin:14px 0;padding:10px 12px;border:1px solid rgba(244,63,94,.45);background:rgba(244,63,94,.12);color:#fda4af;border-radius:6px;font-size:13px;">${escapeHtml(opts.error)}</div>`
+      : '';
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Authorize ${escapeHtml(opts.clientName)} — ColabControl</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;">
+  <div style="width:100%;max-width:440px;background:#0F172A;border:1px solid #1e293b;border-radius:10px;padding:24px;">
+    <div style="font-size:12px;font-weight:600;color:#f59e0b;letter-spacing:.04em;text-transform:uppercase;">ColabControl MCP Authorization</div>
+    <h1 style="margin:8px 0 6px;font-size:20px;font-weight:600;color:#f8fafc;">Connect ${escapeHtml(opts.clientName)}</h1>
+    <p style="margin:0 0 14px;font-size:13px;color:#94a3b8;line-height:1.5;">
+      Enter an existing ColabControl MCP access key (or <code style="color:#cbd5e1;">MCP_API_KEY</code>) to approve access for the scopes below. The granted token inherits at most your key's scopes.
+    </p>
+    <div style="padding:10px 12px;border:1px solid #1e293b;background:#0B1120;border-radius:6px;font-size:12px;color:#94a3b8;">
+      <div>Requested scopes:</div>
+      <ul style="margin:6px 0 0;padding-left:18px;">${scopeList}</ul>
+    </div>
+    ${errBlock}
+    <form method="POST" action="/oauth/authorize" style="margin-top:16px;">
+      <input type="hidden" name="client_id" value="${escapeHtml(opts.clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${escapeHtml(opts.redirectUri)}" />
+      <input type="hidden" name="code_challenge" value="${escapeHtml(opts.codeChallenge)}" />
+      <input type="hidden" name="code_challenge_method" value="S256" />
+      <input type="hidden" name="state" value="${escapeHtml(opts.state)}" />
+      <input type="hidden" name="scope" value="${escapeHtml(opts.scopes.join(' '))}" />
+      <label for="access_key" style="display:block;font-size:12px;font-weight:500;color:#cbd5e1;margin-bottom:6px;">ColabControl Access Key</label>
+      <input id="access_key" name="access_key" type="password" required autocomplete="off" placeholder="cc_mcp_..." style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:6px;border:1px solid #334155;background:#0B1120;color:#f8fafc;font-family:monospace;font-size:13px;" />
+      <button type="submit" style="margin-top:14px;width:100%;padding:10px 14px;border:0;border-radius:6px;background:#f59e0b;color:#020617;font-weight:600;font-size:13px;cursor:pointer;">Approve Connection</button>
+    </form>
+    <p style="margin:14px 0 0;font-size:11px;color:#64748b;word-break:break-all;">Callback: ${escapeHtml(opts.redirectUri)}</p>
+  </div>
+</body>
+</html>`;
+  }
+
+  function buildBearerChallengeHeader(req: Request): string {
+    const origin = resolvePublicOrigin(req);
+    return `Bearer realm="ColabControl MCP", resource_metadata="${origin}/.well-known/oauth-protected-resource"`;
+  }
+
+  function markCallerUsed(caller: AuthenticatedMcpCaller): void {
+    const now = new Date().toISOString();
+    mcpTotalCalls += 1;
+    if (caller.isEnv) {
+      envTokenCallCount += 1;
+      envTokenLastUsedAt = now;
+      return;
+    }
+    const stored = mcpTokens.get(caller.id);
+    if (stored) {
+      stored.callCount += 1;
+      stored.lastUsedAt = now;
+    }
+  }
+
+  // Dashboard MCP Management Endpoints
+  app.get('/api/mcp/status', (_req: Request, res: Response) => {
+    res.json(getMcpStatusPayload());
+  });
+
+  app.patch('/api/mcp/config', (req: Request, res: Response) => {
+    if (!verifySameOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Forbidden request origin.' });
+      return;
+    }
+    if (typeof req.body?.enabled === 'boolean') {
+      mcpEnabled = req.body.enabled;
+    }
+    if (typeof req.body?.toolName === 'string' && typeof req.body?.toolEnabled === 'boolean') {
+      const exists = MCP_TOOLS.some((t) => t.name === req.body.toolName);
+      if (!exists) {
+        res.status(404).json({ error: `Unknown MCP tool "${req.body.toolName}".` });
+        return;
+      }
+      if (req.body.toolEnabled) {
+        mcpDisabledTools.delete(req.body.toolName);
+      } else {
+        mcpDisabledTools.add(req.body.toolName);
+      }
+    }
+    const status = getMcpStatusPayload();
+    broadcastEvent('mcp_status', status);
+    res.json(status);
+  });
+
+  app.post('/api/mcp/tokens', (req: Request, res: Response) => {
+    if (!verifySameOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Forbidden request origin.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > 60) {
+      res.status(400).json({ error: 'Token name is required (max 60 characters).' });
+      return;
+    }
+    const rawScopes: unknown[] = Array.isArray(req.body?.scopes) ? req.body.scopes : ['read'];
+    const scopes: McpScope[] = Array.from(
+      new Set(
+        rawScopes.filter(
+          (s): s is McpScope =>
+            typeof s === 'string' && MCP_VALID_SCOPES.includes(s as McpScope)
+        )
+      )
+    );
+    if (scopes.length === 0) {
+      res.status(400).json({ error: 'Select at least one permission scope.' });
+      return;
+    }
+    const id = `tok-${crypto.randomBytes(8).toString('hex')}`;
+    const plaintext = `cc_mcp_${crypto.randomBytes(24).toString('base64url')}`;
+    const prefix = `${plaintext.slice(0, 12)}...${plaintext.slice(-4)}`;
+    const stored: StoredMcpToken = {
+      id,
+      name,
+      prefix,
+      hash: sha256Buffer(plaintext),
+      scopes,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      callCount: 0,
+      source: 'dashboard',
+      expiresAt: null,
+    };
+    mcpTokens.set(id, stored);
+    const status = getMcpStatusPayload();
+    broadcastEvent('mcp_status', status);
+    const summary: McpTokenSummary = {
+      id: stored.id,
+      name: stored.name,
+      prefix: stored.prefix,
+      scopes: [...stored.scopes],
+      createdAt: stored.createdAt,
+      lastUsedAt: null,
+      callCount: 0,
+      source: 'dashboard',
+    };
+    res.status(201).json({ token: plaintext, summary, status });
+  });
+
+  app.delete('/api/mcp/tokens/:id', (req: Request, res: Response) => {
+    if (!verifySameOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Forbidden request origin.' });
+      return;
+    }
+    const tokenId = req.params.id;
+    if (!mcpTokens.has(tokenId)) {
+      res.status(404).json({ error: 'MCP token not found.' });
+      return;
+    }
+    mcpTokens.delete(tokenId);
+    const status = getMcpStatusPayload();
+    broadcastEvent('mcp_status', status);
+    res.json(status);
+  });
+
+  app.delete('/api/mcp/activity', (req: Request, res: Response) => {
+    if (!verifySameOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Forbidden request origin.' });
+      return;
+    }
+    mcpActivity.length = 0;
+    const status = getMcpStatusPayload();
+    broadcastEvent('mcp_status', status);
+    res.json(status);
+  });
+
+  // Streamable HTTP MCP Endpoint (No wildcard CORS on authenticated endpoint)
+  app.get('/api/mcp', (req: Request, res: Response) => {
+    const caller = authenticateMcpRequest(req);
+    if (!caller) {
+      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      res.status(401).json({ error: 'Valid Bearer token required.' });
+      return;
+    }
+    res.setHeader('Allow', 'POST, DELETE');
+    res.status(405).json({
+      error: 'Use POST /api/mcp with JSON-RPC 2.0 messages for Streamable HTTP MCP transport.',
+    });
+  });
+
+  app.delete('/api/mcp', (req: Request, res: Response) => {
+    const caller = authenticateMcpRequest(req);
+    if (!caller) {
+      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      res.status(401).json({ error: 'Valid Bearer token required.' });
+      return;
+    }
+    const sid = req.headers['mcp-session-id'];
+    if (typeof sid === 'string') {
+      mcpSessions.delete(sid);
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  // =========================================================================
+  // ChatGPT Developer Mode OAuth 2.1 (PKCE + DCR) & Custom GPT OpenAPI 3.1
+  // =========================================================================
+  app.get(
+    ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp'],
+    (req: Request, res: Response) => {
+      const origin = resolvePublicOrigin(req);
+      res.json({
+        resource: `${origin}/api/mcp`,
+        authorization_servers: [origin],
+        scopes_supported: MCP_VALID_SCOPES,
+        bearer_methods_supported: ['header'],
+        resource_documentation: origin,
+      });
+    }
+  );
+
+  app.get('/.well-known/oauth-authorization-server', (req: Request, res: Response) => {
+    const origin = resolvePublicOrigin(req);
+    res.json({
+      issuer: origin,
+      authorization_endpoint: `${origin}/oauth/authorize`,
+      token_endpoint: `${origin}/api/oauth/token`,
+      registration_endpoint: `${origin}/api/oauth/register`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      scopes_supported: MCP_VALID_SCOPES,
+    });
+  });
+
+  app.get('/.well-known/ai-plugin.json', (req: Request, res: Response) => {
+    const origin = resolvePublicOrigin(req);
+    res.json({
+      schema_version: 'v1',
+      name_for_human: 'ColabControl',
+      name_for_model: 'colabcontrol',
+      description_for_human: 'Manage Google Colab runtimes, GitHub notebooks, logs, and Python execution.',
+      description_for_model:
+        'Control Google Colab runtimes via google-colab-cli: check status, list/create/stop runtimes, restart kernels, inspect GitHub notebooks, execute Python code, and read logs.',
+      auth: {
+        type: 'user_http',
+        authorization_type: 'bearer',
+      },
+      api: {
+        type: 'openapi',
+        url: `${origin}/api/mcp/openapi.json`,
+      },
+      contact_email: 'noreply@example.com',
+      legal_info_url: origin,
+    });
+  });
+
+  app.post('/api/oauth/register', (req: Request, res: Response) => {
+    const rawRedirects = Array.isArray(req.body?.redirect_uris) ? req.body.redirect_uris : [];
+    const redirectUris = rawRedirects
+      .filter((u: unknown): u is string => typeof u === 'string' && isAllowedOAuthRedirectUri(u))
+      .slice(0, 10);
+    if (redirectUris.length === 0) {
+      res.status(400).json({ error: 'invalid_redirect_uri', error_description: 'At least one valid HTTPS (or localhost) redirect_uri is required.' });
+      return;
+    }
+    if (oauthClients.size >= MAX_OAUTH_CLIENTS) {
+      const oldestKey = oauthClients.keys().next().value;
+      if (oldestKey) oauthClients.delete(oldestKey);
+    }
+    const clientName =
+      typeof req.body?.client_name === 'string' && req.body.client_name.trim()
+        ? req.body.client_name.trim().slice(0, 60)
+        : 'ChatGPT MCP Client';
+    const authMethod =
+      req.body?.token_endpoint_auth_method === 'client_secret_post'
+        ? 'client_secret_post'
+        : 'none';
+    const clientId = `cc_client_${crypto.randomBytes(12).toString('base64url')}`;
+    const clientSecret =
+      authMethod === 'client_secret_post'
+        ? `cc_secret_${crypto.randomBytes(24).toString('base64url')}`
+        : null;
+
+    oauthClients.set(clientId, {
+      clientId,
+      clientSecretHash: clientSecret ? sha256Buffer(clientSecret) : null,
+      clientName,
+      redirectUris,
+      tokenEndpointAuthMethod: authMethod,
+      createdAt: Date.now(),
+    });
+
+    const response: Record<string, unknown> = {
+      client_id: clientId,
+      client_name: clientName,
+      redirect_uris: redirectUris,
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      token_endpoint_auth_method: authMethod,
+      client_id_issued_at: Math.floor(Date.now() / 1000),
+    };
+    if (clientSecret) {
+      response.client_secret = clientSecret;
+      response.client_secret_expires_at = 0;
+    }
+    res.status(201).json(response);
+  });
+
+  app.get('/oauth/authorize', (req: Request, res: Response) => {
+    const responseType = typeof req.query.response_type === 'string' ? req.query.response_type : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const redirectUri = typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri.trim() : '';
+    const codeChallenge = typeof req.query.code_challenge === 'string' ? req.query.code_challenge.trim() : '';
+    const codeChallengeMethod =
+      typeof req.query.code_challenge_method === 'string' ? req.query.code_challenge_method.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const scopeStr = typeof req.query.scope === 'string' ? req.query.scope : '';
+
+    if (responseType !== 'code') {
+      res.status(400).type('text/plain').send('Unsupported response_type. Expected "code".');
+      return;
+    }
+    if (!codeChallenge || codeChallengeMethod !== 'S256') {
+      res.status(400).type('text/plain').send('PKCE S256 code_challenge is required.');
+      return;
+    }
+    const client = oauthClients.get(clientId);
+    const validRedirect = client
+      ? client.redirectUris.includes(redirectUri)
+      : isAllowedOAuthRedirectUri(redirectUri);
+    if (!validRedirect) {
+      res.status(400).type('text/plain').send('Invalid or unregistered redirect_uri.');
+      return;
+    }
+    const scopes = parseRequestedScopes(scopeStr);
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+    res.status(200).type('html').send(
+      renderOAuthConsentPage({
+        clientId,
+        clientName: client?.clientName || 'External MCP Client',
+        redirectUri,
+        codeChallenge,
+        state,
+        scopes,
+      })
+    );
+  });
+
+  app.post('/oauth/authorize', (req: Request, res: Response) => {
+    const clientId = typeof req.body?.client_id === 'string' ? req.body.client_id.trim() : '';
+    const redirectUri = typeof req.body?.redirect_uri === 'string' ? req.body.redirect_uri.trim() : '';
+    const codeChallenge = typeof req.body?.code_challenge === 'string' ? req.body.code_challenge.trim() : '';
+    const codeChallengeMethod =
+      typeof req.body?.code_challenge_method === 'string' ? req.body.code_challenge_method.trim() : '';
+    const state = typeof req.body?.state === 'string' ? req.body.state : '';
+    const scopeStr = typeof req.body?.scope === 'string' ? req.body.scope : '';
+    const accessKey = typeof req.body?.access_key === 'string' ? req.body.access_key : '';
+
+    if (!codeChallenge || codeChallengeMethod !== 'S256') {
+      res.status(400).type('text/plain').send('PKCE S256 code_challenge is required.');
+      return;
+    }
+    const client = oauthClients.get(clientId);
+    const validRedirect = client
+      ? client.redirectUris.includes(redirectUri)
+      : isAllowedOAuthRedirectUri(redirectUri);
+    if (!validRedirect) {
+      res.status(400).type('text/plain').send('Invalid or unregistered redirect_uri.');
+      return;
+    }
+
+    const requestedScopes = parseRequestedScopes(scopeStr);
+    const verified = verifyRawMcpToken(accessKey);
+    if (!verified) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+      res.status(401).type('html').send(
+        renderOAuthConsentPage({
+          clientId,
+          clientName: client?.clientName || 'External MCP Client',
+          redirectUri,
+          codeChallenge,
+          state,
+          scopes: requestedScopes,
+          error: 'Invalid or expired ColabControl access key. Generate one in MCP Server settings first.',
+        })
+      );
+      return;
+    }
+
+    const grantedScopes = requestedScopes.filter((s) => verified.scopes.includes(s));
+    if (grantedScopes.length === 0) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+      res.status(403).type('html').send(
+        renderOAuthConsentPage({
+          clientId,
+          clientName: client?.clientName || 'External MCP Client',
+          redirectUri,
+          codeChallenge,
+          state,
+          scopes: requestedScopes,
+          error: 'The provided access key does not include any of the requested scopes.',
+        })
+      );
+      return;
+    }
+
+    // Prune expired codes
+    for (const [k, v] of oauthCodes.entries()) {
+      if (Date.now() >= v.expiresAt) oauthCodes.delete(k);
+    }
+    if (oauthCodes.size >= MAX_OAUTH_CODES) {
+      const oldest = oauthCodes.keys().next().value;
+      if (oldest) oauthCodes.delete(oldest);
+    }
+
+    const rawCode = `cc_code_${crypto.randomBytes(24).toString('base64url')}`;
+    const codeKey = crypto.randomBytes(8).toString('hex');
+    oauthCodes.set(codeKey, {
+      codeHash: sha256Buffer(rawCode),
+      clientId,
+      redirectUri,
+      codeChallenge,
+      scopes: grantedScopes,
+      clientName: client?.clientName || 'ChatGPT MCP Client',
+      expiresAt: Date.now() + OAUTH_CODE_TTL_MS,
+    });
+
+    const redirectTarget = new URL(redirectUri);
+    redirectTarget.searchParams.set('code', rawCode);
+    if (state) redirectTarget.searchParams.set('state', state);
+    res.redirect(302, redirectTarget.toString());
+  });
+
+  app.post('/api/oauth/token', (req: Request, res: Response) => {
+    const grantType = typeof req.body?.grant_type === 'string' ? req.body.grant_type : '';
+    if (grantType !== 'authorization_code') {
+      res.status(400).json({ error: 'unsupported_grant_type' });
+      return;
+    }
+    const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const redirectUri = typeof req.body?.redirect_uri === 'string' ? req.body.redirect_uri.trim() : '';
+    const clientId = typeof req.body?.client_id === 'string' ? req.body.client_id.trim() : '';
+    const clientSecret = typeof req.body?.client_secret === 'string' ? req.body.client_secret : '';
+    const codeVerifier = typeof req.body?.code_verifier === 'string' ? req.body.code_verifier.trim() : '';
+
+    if (!rawCode || !codeVerifier) {
+      res.status(400).json({ error: 'invalid_request', error_description: 'code and code_verifier are required.' });
+      return;
+    }
+
+    const candidateHash = sha256Buffer(rawCode);
+    let matchedKey: string | null = null;
+    let matchedCode: StoredOAuthCode | null = null;
+    for (const [k, record] of oauthCodes.entries()) {
+      if (Date.now() >= record.expiresAt) {
+        oauthCodes.delete(k);
+        continue;
+      }
+      if (safeHashEquals(candidateHash, record.codeHash)) {
+        matchedKey = k;
+        matchedCode = record;
+        break;
+      }
+    }
+
+    if (!matchedKey || !matchedCode) {
+      res.status(400).json({ error: 'invalid_grant', error_description: 'Authorization code is invalid or expired.' });
+      return;
+    }
+    // Single-use code: consume immediately
+    oauthCodes.delete(matchedKey);
+
+    if (matchedCode.clientId !== clientId || matchedCode.redirectUri !== redirectUri) {
+      res.status(400).json({ error: 'invalid_grant', error_description: 'client_id or redirect_uri mismatch.' });
+      return;
+    }
+
+    const client = oauthClients.get(clientId);
+    if (client?.clientSecretHash) {
+      if (!clientSecret || !safeHashEquals(sha256Buffer(clientSecret), client.clientSecretHash)) {
+        res.status(401).json({ error: 'invalid_client' });
+        return;
+      }
+    }
+
+    const expectedChallenge = crypto
+      .createHash('sha256')
+      .update(codeVerifier, 'ascii')
+      .digest('base64url');
+    if (
+      expectedChallenge.length !== matchedCode.codeChallenge.length ||
+      !crypto.timingSafeEqual(
+        Buffer.from(expectedChallenge, 'utf8'),
+        Buffer.from(matchedCode.codeChallenge, 'utf8')
+      )
+    ) {
+      res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE verification failed.' });
+      return;
+    }
+
+    const id = `tok-${crypto.randomBytes(8).toString('hex')}`;
+    const accessToken = `cc_oauth_${crypto.randomBytes(24).toString('base64url')}`;
+    const prefix = `${accessToken.slice(0, 14)}...${accessToken.slice(-4)}`;
+    const stored: StoredMcpToken = {
+      id,
+      name: `${matchedCode.clientName} (OAuth)`,
+      prefix,
+      hash: sha256Buffer(accessToken),
+      scopes: [...matchedCode.scopes],
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      callCount: 0,
+      source: 'oauth',
+      expiresAt: Date.now() + OAUTH_TOKEN_TTL_MS,
+    };
+    mcpTokens.set(id, stored);
+    broadcastEvent('mcp_status', getMcpStatusPayload());
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.json({
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: Math.floor(OAUTH_TOKEN_TTL_MS / 1000),
+      scope: matchedCode.scopes.join(' '),
+    });
+  });
+
+  // OpenAPI 3.1 Schema for ChatGPT Custom GPT Actions (public metadata — zero secrets)
+  app.get('/api/mcp/openapi.json', (req: Request, res: Response) => {
+    const origin = resolvePublicOrigin(req);
+    const paths: Record<string, unknown> = {};
+    for (const tool of MCP_TOOLS) {
+      if (mcpDisabledTools.has(tool.name)) continue;
+      paths[`/api/mcp/tools/${tool.name}`] = {
+        post: {
+          operationId: tool.name,
+          summary: `${tool.name} (${tool.scope} scope)`,
+          description: tool.description,
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: tool.inputSchema,
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Tool executed successfully.',
+              content: {
+                'application/json': {
+                  schema: { type: 'object', additionalProperties: true },
+                },
+              },
+            },
+            '401': { description: 'Missing or invalid Bearer access key.' },
+            '403': { description: 'Access key lacks the required permission scope or tool is disabled.' },
+            '503': { description: 'MCP server is currently paused.' },
+          },
+        },
+      };
+    }
+
+    res.json({
+      openapi: '3.1.0',
+      info: {
+        title: 'ColabControl API',
+        description:
+          'Manage Google Colab runtimes, GitHub notebooks, logs, and Python execution via ChatGPT Custom GPT Actions.',
+        version: '1.0.0',
+      },
+      servers: [{ url: origin }],
+      security: [{ BearerAuth: [] }],
+      components: {
+        securitySchemes: {
+          BearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'MCP Access Key',
+          },
+        },
+      },
+      paths,
+    });
+  });
+
+  // Authenticated REST Tool Bridge for ChatGPT Custom GPT Actions
+  app.post('/api/mcp/tools/:name', async (req: Request, res: Response) => {
+    const caller = authenticateMcpRequest(req);
+    if (!caller) {
+      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      res.status(401).json({ error: 'Unauthorized: provide a valid Bearer MCP access token.' });
+      return;
+    }
+    if (!mcpEnabled) {
+      res.status(503).json({ error: 'ColabControl MCP server is currently disabled.' });
+      return;
+    }
+
+    const startMs = Date.now();
+    const toolName = String(req.params.name || '').trim();
+    const tool = MCP_TOOLS.find((t) => t.name === toolName);
+    if (!tool) {
+      res.status(404).json({ error: `Unknown tool "${toolName}".` });
+      return;
+    }
+    if (mcpDisabledTools.has(tool.name)) {
+      recordMcpActivity({
+        tokenName: caller.name,
+        method: 'rest/tool',
+        toolName: tool.name,
+        status: 'denied',
+        durationMs: Date.now() - startMs,
+        summary: `Blocked: tool "${tool.name}" is disabled`,
+      });
+      res.status(403).json({ error: `Tool "${tool.name}" is disabled in ColabControl.` });
+      return;
+    }
+    if (!caller.scopes.includes(tool.scope)) {
+      recordMcpActivity({
+        tokenName: caller.name,
+        method: 'rest/tool',
+        toolName: tool.name,
+        status: 'denied',
+        durationMs: Date.now() - startMs,
+        summary: `Denied: token lacks "${tool.scope}" scope`,
+      });
+      res.status(403).json({
+        error: `Permission denied: "${tool.name}" requires the "${tool.scope}" scope.`,
+      });
+      return;
+    }
+
+    const toolArgs =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    markCallerUsed(caller);
+    try {
+      const output = await tool.handler(toolArgs);
+      const durationMs = Date.now() - startMs;
+      recordMcpActivity({
+        tokenName: caller.name,
+        method: 'rest/tool',
+        toolName: tool.name,
+        status: 'ok',
+        durationMs,
+        summary: `Completed in ${durationMs}ms (OpenAPI)`,
+      });
+      broadcastEvent('mcp_status', getMcpStatusPayload());
+      res.json(output);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Tool execution failed.';
+      recordMcpActivity({
+        tokenName: caller.name,
+        method: 'rest/tool',
+        toolName: tool.name,
+        status: 'error',
+        durationMs: Date.now() - startMs,
+        summary: message.slice(0, 140),
+      });
+      broadcastEvent('mcp_status', getMcpStatusPayload());
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/mcp', async (req: Request, res: Response) => {
+    const caller = authenticateMcpRequest(req);
+    if (!caller) {
+      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Unauthorized: provide a valid Bearer MCP access token.' },
+      });
+      return;
+    }
+    if (!mcpEnabled) {
+      res.status(503).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32002, message: 'ColabControl MCP server is currently disabled.' },
+      });
+      return;
+    }
+
+    const handleSingleMessage = async (
+      msg: unknown
+    ): Promise<{ response: Record<string, unknown> | null; newSessionId?: string }> => {
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        return {
+          response: {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid JSON-RPC request object.' },
+          },
+        };
+      }
+      const rpc = msg as {
+        jsonrpc?: string;
+        id?: string | number | null;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+        return {
+          response: {
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            error: { code: -32600, message: 'Invalid JSON-RPC 2.0 message.' },
+          },
+        };
+      }
+
+      const isNotification = rpc.id === undefined;
+      const startMs = Date.now();
+      const params =
+        rpc.params && typeof rpc.params === 'object' && !Array.isArray(rpc.params)
+          ? rpc.params
+          : {};
+
+      if (rpc.method === 'notifications/initialized' || rpc.method === 'notifications/cancelled') {
+        return { response: null };
+      }
+
+      if (rpc.method === 'ping') {
+        return { response: { jsonrpc: '2.0', id: rpc.id ?? null, result: {} } };
+      }
+
+      if (rpc.method === 'initialize') {
+        const requestedVersion =
+          typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+        const protocolVersion = MCP_PROTOCOL_VERSIONS.includes(requestedVersion)
+          ? requestedVersion
+          : MCP_PROTOCOL_VERSIONS[0];
+        const sessionId = `mcp-sess-${crypto.randomBytes(12).toString('hex')}`;
+        mcpSessions.set(sessionId, { createdAt: new Date().toISOString(), tokenId: caller.id });
+        markCallerUsed(caller);
+        recordMcpActivity({
+          tokenName: caller.name,
+          method: 'initialize',
+          toolName: null,
+          status: 'ok',
+          durationMs: Date.now() - startMs,
+          summary: `Connected via MCP ${protocolVersion}`,
+        });
+        broadcastEvent('mcp_status', getMcpStatusPayload());
+        return {
+          newSessionId: sessionId,
+          response: {
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            result: {
+              protocolVersion,
+              capabilities: {
+                tools: { listChanged: false },
+                resources: { subscribe: false, listChanged: false },
+              },
+              serverInfo: {
+                name: 'colabcontrol-mcp',
+                version: '1.0.0',
+              },
+            },
+          },
+        };
+      }
+
+      if (rpc.method === 'tools/list') {
+        markCallerUsed(caller);
+        const tools = MCP_TOOLS.filter((t) => !mcpDisabledTools.has(t.name)).map((t) => ({
+          name: t.name,
+          description: `[scope: ${t.scope}] ${t.description}`,
+          inputSchema: t.inputSchema,
+        }));
+        recordMcpActivity({
+          tokenName: caller.name,
+          method: 'tools/list',
+          toolName: null,
+          status: 'ok',
+          durationMs: Date.now() - startMs,
+          summary: `Listed ${tools.length} enabled tool(s)`,
+        });
+        return {
+          response: isNotification ? null : { jsonrpc: '2.0', id: rpc.id ?? null, result: { tools } },
+        };
+      }
+
+      if (rpc.method === 'tools/call') {
+        const toolName = typeof params.name === 'string' ? params.name.trim() : '';
+        const toolArgs =
+          params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        const tool = MCP_TOOLS.find((t) => t.name === toolName);
+        if (!tool) {
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'tools/call',
+            toolName: toolName || '(missing)',
+            status: 'error',
+            durationMs: Date.now() - startMs,
+            summary: `Unknown tool "${toolName}"`,
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: { code: -32602, message: `Unknown tool "${toolName}".` },
+                },
+          };
+        }
+        if (mcpDisabledTools.has(tool.name)) {
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'tools/call',
+            toolName: tool.name,
+            status: 'denied',
+            durationMs: Date.now() - startMs,
+            summary: `Blocked: tool "${tool.name}" is disabled`,
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  result: {
+                    isError: true,
+                    content: [{ type: 'text', text: `Tool "${tool.name}" is disabled in ColabControl.` }],
+                  },
+                },
+          };
+        }
+        if (!caller.scopes.includes(tool.scope)) {
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'tools/call',
+            toolName: tool.name,
+            status: 'denied',
+            durationMs: Date.now() - startMs,
+            summary: `Denied: token lacks "${tool.scope}" scope`,
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  result: {
+                    isError: true,
+                    content: [
+                      {
+                        type: 'text',
+                        text: `Permission denied: "${tool.name}" requires the "${tool.scope}" scope.`,
+                      },
+                    ],
+                  },
+                },
+          };
+        }
+
+        markCallerUsed(caller);
+        try {
+          const output = await tool.handler(toolArgs);
+          const durationMs = Date.now() - startMs;
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'tools/call',
+            toolName: tool.name,
+            status: 'ok',
+            durationMs,
+            summary: `Completed in ${durationMs}ms`,
+          });
+          broadcastEvent('mcp_status', getMcpStatusPayload());
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  result: {
+                    content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+                    isError: false,
+                  },
+                },
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Tool execution failed.';
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'tools/call',
+            toolName: tool.name,
+            status: 'error',
+            durationMs: Date.now() - startMs,
+            summary: message.slice(0, 140),
+          });
+          broadcastEvent('mcp_status', getMcpStatusPayload());
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  result: {
+                    isError: true,
+                    content: [{ type: 'text', text: message }],
+                  },
+                },
+          };
+        }
+      }
+
+      if (rpc.method === 'resources/list') {
+        markCallerUsed(caller);
+        return {
+          response: isNotification
+            ? null
+            : { jsonrpc: '2.0', id: rpc.id ?? null, result: { resources: MCP_RESOURCES } },
+        };
+      }
+
+      if (rpc.method === 'resources/read') {
+        const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
+        if (!caller.scopes.includes('read')) {
+          recordMcpActivity({
+            tokenName: caller.name,
+            method: 'resources/read',
+            toolName: uri,
+            status: 'denied',
+            durationMs: Date.now() - startMs,
+            summary: 'Denied: token lacks "read" scope',
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: { code: -32003, message: 'Permission denied: requires "read" scope.' },
+                },
+          };
+        }
+        markCallerUsed(caller);
+        let payload: unknown;
+        if (uri === 'colabcontrol://status') {
+          payload = {
+            bridge: { ...bridgeInfo },
+            activeRuntimes: Array.from(runtimes.values()).filter((r) => r.status !== 'stopped').length,
+          };
+        } else if (uri === 'colabcontrol://runtimes') {
+          payload = Array.from(runtimes.values());
+        } else if (uri === 'colabcontrol://runs') {
+          payload = runHistory.slice(0, 50);
+        } else if (uri === 'colabcontrol://logs') {
+          payload = logs.slice(-100);
+        } else {
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: { code: -32002, message: `Unknown resource URI: ${uri}` },
+                },
+          };
+        }
+        recordMcpActivity({
+          tokenName: caller.name,
+          method: 'resources/read',
+          toolName: uri,
+          status: 'ok',
+          durationMs: Date.now() - startMs,
+          summary: `Read ${uri}`,
+        });
+        return {
+          response: isNotification
+            ? null
+            : {
+                jsonrpc: '2.0',
+                id: rpc.id ?? null,
+                result: {
+                  contents: [
+                    {
+                      uri,
+                      mimeType: 'application/json',
+                      text: JSON.stringify(payload, null, 2),
+                    },
+                  ],
+                },
+              },
+        };
+      }
+
+      return {
+        response: isNotification
+          ? null
+          : {
+              jsonrpc: '2.0',
+              id: rpc.id ?? null,
+              error: { code: -32601, message: `Method not found: ${rpc.method}` },
+            },
+      };
+    };
+
+    try {
+      if (Array.isArray(req.body)) {
+        const responses: Record<string, unknown>[] = [];
+        for (const item of req.body) {
+          const outcome = await handleSingleMessage(item);
+          if (outcome.newSessionId) {
+            res.setHeader('Mcp-Session-Id', outcome.newSessionId);
+          }
+          if (outcome.response) responses.push(outcome.response);
+        }
+        if (responses.length === 0) {
+          res.status(202).end();
+          return;
+        }
+        res.status(200).json(responses);
+        return;
+      }
+
+      const outcome = await handleSingleMessage(req.body);
+      if (outcome.newSessionId) {
+        res.setHeader('Mcp-Session-Id', outcome.newSessionId);
+      }
+      if (!outcome.response) {
+        res.status(202).end();
+        return;
+      }
+      res.status(200).json(outcome.response);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Internal MCP server error.';
+      res.status(500).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32603, message: msg },
+      });
     }
   });
 
