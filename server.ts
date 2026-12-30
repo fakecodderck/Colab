@@ -4126,12 +4126,50 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     return null;
   }
 
-  function authenticateMcpRequest(req: Request): AuthenticatedMcpCaller | null {
+  function authenticateMcpRequest(
+    req: Request,
+    pathApiKey?: string
+  ): AuthenticatedMcpCaller | null {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return null;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      return verifyRawMcpToken(authHeader.slice(7));
     }
-    return verifyRawMcpToken(authHeader.slice(7));
+    if (typeof pathApiKey === 'string' && pathApiKey.trim()) {
+      return verifyRawMcpToken(pathApiKey);
+    }
+    const queryKey =
+      typeof req.query.api_key === 'string'
+        ? req.query.api_key
+        : typeof req.query.key === 'string'
+          ? req.query.key
+          : '';
+    if (queryKey.trim()) {
+      return verifyRawMcpToken(queryKey);
+    }
+    return null;
+  }
+
+  function setNoCacheReferrerHeaders(res: Response): void {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+  }
+
+  function setOAuthConsentSecurityHeaders(res: Response, redirectUri: string): void {
+    let formAction = "'self'";
+    try {
+      const redirectOrigin = new URL(redirectUri).origin;
+      if (redirectOrigin && redirectOrigin !== 'null') {
+        formAction = `'self' ${redirectOrigin}`;
+      }
+    } catch {
+      // Keep locked to 'self'
+    }
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`
+    );
+    setNoCacheReferrerHeaders(res);
   }
 
   const SAFE_HOST_REGEX = /^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/;
@@ -4398,24 +4436,38 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
   });
 
   // Streamable HTTP MCP Endpoint (No wildcard CORS on authenticated endpoint)
-  app.get('/api/mcp', (req: Request, res: Response) => {
-    const caller = authenticateMcpRequest(req);
+  const handleMcpGet = (req: Request, res: Response, pathApiKey?: string): void => {
+    if (pathApiKey) setNoCacheReferrerHeaders(res);
+    const caller = authenticateMcpRequest(req, pathApiKey);
     if (!caller) {
-      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
-      res.status(401).json({ error: 'Valid Bearer token required.' });
+      if (!pathApiKey) {
+        res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      }
+      res.status(401).json({
+        error: pathApiKey
+          ? 'Unauthorized: invalid or expired MCP access key in URL.'
+          : 'Valid Bearer token required.',
+      });
       return;
     }
     res.setHeader('Allow', 'POST, DELETE');
     res.status(405).json({
-      error: 'Use POST /api/mcp with JSON-RPC 2.0 messages for Streamable HTTP MCP transport.',
+      error: 'Use POST with JSON-RPC 2.0 messages for Streamable HTTP MCP transport.',
     });
-  });
+  };
 
-  app.delete('/api/mcp', (req: Request, res: Response) => {
-    const caller = authenticateMcpRequest(req);
+  const handleMcpDelete = (req: Request, res: Response, pathApiKey?: string): void => {
+    if (pathApiKey) setNoCacheReferrerHeaders(res);
+    const caller = authenticateMcpRequest(req, pathApiKey);
     if (!caller) {
-      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
-      res.status(401).json({ error: 'Valid Bearer token required.' });
+      if (!pathApiKey) {
+        res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      }
+      res.status(401).json({
+        error: pathApiKey
+          ? 'Unauthorized: invalid or expired MCP access key in URL.'
+          : 'Valid Bearer token required.',
+      });
       return;
     }
     const sid = req.headers['mcp-session-id'];
@@ -4423,7 +4475,17 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       mcpSessions.delete(sid);
     }
     res.status(200).json({ ok: true });
-  });
+  };
+
+  app.get('/api/mcp', (req: Request, res: Response) => handleMcpGet(req, res));
+  app.get('/api/mcp/key/:apiKey', (req: Request, res: Response) =>
+    handleMcpGet(req, res, String(req.params.apiKey || ''))
+  );
+
+  app.delete('/api/mcp', (req: Request, res: Response) => handleMcpDelete(req, res));
+  app.delete('/api/mcp/key/:apiKey', (req: Request, res: Response) =>
+    handleMcpDelete(req, res, String(req.params.apiKey || ''))
+  );
 
   // =========================================================================
   // ChatGPT Developer Mode OAuth 2.1 (PKCE + DCR) & Custom GPT OpenAPI 3.1
@@ -4558,7 +4620,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       return;
     }
     const scopes = parseRequestedScopes(scopeStr);
-    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+    setOAuthConsentSecurityHeaders(res, redirectUri);
     res.status(200).type('html').send(
       renderOAuthConsentPage({
         clientId,
@@ -4597,7 +4659,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     const requestedScopes = parseRequestedScopes(scopeStr);
     const verified = verifyRawMcpToken(accessKey);
     if (!verified) {
-      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+      setOAuthConsentSecurityHeaders(res, redirectUri);
       res.status(401).type('html').send(
         renderOAuthConsentPage({
           clientId,
@@ -4614,7 +4676,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
 
     const grantedScopes = requestedScopes.filter((s) => verified.scopes.includes(s));
     if (grantedScopes.length === 0) {
-      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+      setOAuthConsentSecurityHeaders(res, redirectUri);
       res.status(403).type('html').send(
         renderOAuthConsentPage({
           clientId,
@@ -4653,6 +4715,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     const redirectTarget = new URL(redirectUri);
     redirectTarget.searchParams.set('code', rawCode);
     if (state) redirectTarget.searchParams.set('state', state);
+    setNoCacheReferrerHeaders(res);
     res.redirect(302, redirectTarget.toString());
   });
 
@@ -4890,14 +4953,22 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
   });
 
-  app.post('/api/mcp', async (req: Request, res: Response) => {
-    const caller = authenticateMcpRequest(req);
+  const handleMcpPost = async (req: Request, res: Response, pathApiKey?: string): Promise<void> => {
+    if (pathApiKey) setNoCacheReferrerHeaders(res);
+    const caller = authenticateMcpRequest(req, pathApiKey);
     if (!caller) {
-      res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      if (!pathApiKey) {
+        res.setHeader('WWW-Authenticate', buildBearerChallengeHeader(req));
+      }
       res.status(401).json({
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32001, message: 'Unauthorized: provide a valid Bearer MCP access token.' },
+        error: {
+          code: -32001,
+          message: pathApiKey
+            ? 'Unauthorized: invalid or expired MCP access key in URL.'
+            : 'Unauthorized: provide a valid Bearer MCP access token.',
+        },
       });
       return;
     }
@@ -5265,6 +5336,14 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         error: { code: -32603, message: msg },
       });
     }
+  };
+
+  app.post('/api/mcp', async (req: Request, res: Response) => {
+    await handleMcpPost(req, res);
+  });
+
+  app.post('/api/mcp/key/:apiKey', async (req: Request, res: Response) => {
+    await handleMcpPost(req, res, String(req.params.apiKey || ''));
   });
 
   // Return JSON 404 for unknown API routes before SPA fallback

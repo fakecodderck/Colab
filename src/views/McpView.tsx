@@ -27,7 +27,14 @@ interface McpViewProps {
   onNotify: (text: string, kind?: 'info' | 'error') => void;
 }
 
-type ClientSnippetTab = 'chatgpt-mcp' | 'chatgpt-gpt' | 'claude' | 'cursor' | 'generic' | 'curl';
+type ClientSnippetTab =
+  | 'chatgpt-url'
+  | 'chatgpt-mcp'
+  | 'chatgpt-gpt'
+  | 'claude'
+  | 'cursor'
+  | 'generic'
+  | 'curl';
 
 const SCOPE_OPTIONS: Array<{ id: McpScope; label: string; hint: string }> = [
   { id: 'read', label: 'Read', hint: 'Status, runtimes, usage, logs, files, GitHub inspect' },
@@ -80,11 +87,26 @@ export function McpView({
   );
 
   const activeSnippetToken = revealedToken?.value || '<YOUR_MCP_TOKEN>';
+  const noAuthEndpointUrl = useMemo(
+    () => `${endpointUrl}/key/${activeSnippetToken}`,
+    [endpointUrl, activeSnippetToken]
+  );
 
   const snippets: Record<ClientSnippetTab, string> = useMemo(
     () => ({
-      'chatgpt-mcp': `ChatGPT Developer Mode (MCP Connector)
-─────────────────────────────────────
+      'chatgpt-url': `ChatGPT Developer Mode (No Authentication — Key in URL)
+────────────────────────────────────────────────────────
+1. Generate an Access Key on the left (pick only the scopes you need).
+2. Open ChatGPT → Settings → Connectors → Advanced → Enable Developer Mode.
+3. Click "Create" (Add custom MCP server):
+   • MCP Server URL:  ${noAuthEndpointUrl}
+   • Authentication:  No authentication
+4. Click Create — ChatGPT connects directly with no OAuth popup or redirect.
+
+Security tip: Treat this URL like a password. Revoke the key anytime above
+to immediately disable access. Also works as ?api_key=${activeSnippetToken}`,
+      'chatgpt-mcp': `ChatGPT Developer Mode (MCP Connector — OAuth)
+──────────────────────────────────────────────
 1. Open ChatGPT → Settings → Connectors → Advanced → Enable Developer Mode.
 2. Click "Create" (Add custom MCP server):
    • MCP Server URL:  ${endpointUrl}
@@ -92,7 +114,8 @@ export function McpView({
 3. ChatGPT auto-discovers OAuth endpoints from:
    ${oauthDiscoveryUrl}
 4. On the approval screen, paste an Access Key generated on the left
-   (or your server's MCP_API_KEY) and click "Approve Connection".
+   (or your server's MCP_API_KEY) and click "Approve Connection" — your
+   browser will redirect back to ChatGPT automatically.
 
 Note: Use your public HTTPS deployment URL — ChatGPT cannot reach localhost.`,
       'chatgpt-gpt': `ChatGPT Custom GPT Action (OpenAPI 3.1 + Bearer Key)
@@ -156,7 +179,15 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
   -H "Authorization: Bearer ${activeSnippetToken}" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`,
     }),
-    [endpointUrl, openApiUrl, oauthDiscoveryUrl, originUrl, activeSnippetToken, status?.protocolVersions]
+    [
+      endpointUrl,
+      noAuthEndpointUrl,
+      openApiUrl,
+      oauthDiscoveryUrl,
+      originUrl,
+      activeSnippetToken,
+      status?.protocolVersions,
+    ]
   );
 
   const handleCopy = async (key: string, text: string, label: string) => {
@@ -289,7 +320,7 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
           <div className="mt-2 truncate font-mono text-sm font-medium text-slate-100" title={endpointUrl}>
             {status?.endpointPath ?? '/api/mcp'}
           </div>
-          <p className="mt-1 truncate text-xs text-slate-400">Bearer token required</p>
+          <p className="mt-1 truncate text-xs text-slate-400">OAuth, Bearer, or URL key</p>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-3.5 sm:p-4">
@@ -388,21 +419,45 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
                 <code className="min-w-0 flex-1 overflow-x-auto rounded border border-amber-500/30 bg-[#0B1120] px-2.5 py-1.5 font-mono text-xs text-amber-200">
                   {revealedToken.value}
                 </code>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleCopy('revealed', revealedToken.value, 'new MCP access key')
-                  }
-                  className="inline-flex items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/30 whitespace-nowrap shrink-0"
-                >
-                  {copiedKey === 'revealed' ? (
-                    <Check className="h-3.5 w-3.5" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>Copy</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopy('revealed', revealedToken.value, 'new MCP access key')
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/30 whitespace-nowrap shrink-0 sm:flex-initial"
+                  >
+                    {copiedKey === 'revealed' ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>Copy Key</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopy(
+                        'revealed-url',
+                        `${endpointUrl}/key/${revealedToken.value}`,
+                        'No-Auth MCP URL'
+                      )
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-amber-500/40 bg-[#0B1120] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15 whitespace-nowrap shrink-0 sm:flex-initial"
+                  >
+                    {copiedKey === 'revealed-url' ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>Copy URL</span>
+                  </button>
+                </div>
               </div>
+              <p className="mt-2 text-[11px] text-amber-200/75">
+                Use <span className="font-medium text-amber-200">Copy URL</span> when connecting with
+                &ldquo;No authentication&rdquo; in ChatGPT. Treat that URL like a password.
+              </p>
             </div>
           )}
 
@@ -563,7 +618,8 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
           <div className="mt-3 flex flex-nowrap gap-1 overflow-x-auto border-b border-slate-800 pb-2 sm:flex-wrap">
             {(
               [
-                { id: 'chatgpt-mcp', label: 'ChatGPT (MCP)' },
+                { id: 'chatgpt-url', label: 'No Auth (URL Key)' },
+                { id: 'chatgpt-mcp', label: 'ChatGPT (OAuth)' },
                 { id: 'chatgpt-gpt', label: 'Custom GPT' },
                 { id: 'claude', label: 'Claude Desktop' },
                 { id: 'cursor', label: 'Cursor' },
@@ -586,32 +642,59 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
             ))}
           </div>
 
-          {(snippetTab === 'chatgpt-mcp' || snippetTab === 'chatgpt-gpt') && (
-            <div className="mt-3 flex items-center gap-2 rounded-md border border-slate-800 bg-[#0B1120] px-2.5 py-1.5">
-              <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
-                {snippetTab === 'chatgpt-mcp' ? 'MCP URL:' : 'OpenAPI URL:'}
-              </span>
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-amber-300">
-                {snippetTab === 'chatgpt-mcp' ? endpointUrl : openApiUrl}
-              </code>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy(
-                    `quick-${snippetTab}`,
-                    snippetTab === 'chatgpt-mcp' ? endpointUrl : openApiUrl,
-                    snippetTab === 'chatgpt-mcp' ? 'MCP Server URL' : 'OpenAPI Schema URL'
-                  )
-                }
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
-              >
-                {copiedKey === `quick-${snippetTab}` ? (
-                  <Check className="h-3 w-3 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3 w-3" />
-                )}
-                <span>Copy</span>
-              </button>
+          {(snippetTab === 'chatgpt-url' ||
+            snippetTab === 'chatgpt-mcp' ||
+            snippetTab === 'chatgpt-gpt') && (
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center gap-2 rounded-md border border-slate-800 bg-[#0B1120] px-2.5 py-1.5">
+                <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
+                  {snippetTab === 'chatgpt-url'
+                    ? 'No-Auth URL:'
+                    : snippetTab === 'chatgpt-mcp'
+                      ? 'MCP URL:'
+                      : 'OpenAPI URL:'}
+                </span>
+                <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-amber-300">
+                  {snippetTab === 'chatgpt-url'
+                    ? noAuthEndpointUrl
+                    : snippetTab === 'chatgpt-mcp'
+                      ? endpointUrl
+                      : openApiUrl}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      `quick-${snippetTab}`,
+                      snippetTab === 'chatgpt-url'
+                        ? noAuthEndpointUrl
+                        : snippetTab === 'chatgpt-mcp'
+                          ? endpointUrl
+                          : openApiUrl,
+                      snippetTab === 'chatgpt-url'
+                        ? 'No-Auth MCP URL'
+                        : snippetTab === 'chatgpt-mcp'
+                          ? 'MCP Server URL'
+                          : 'OpenAPI Schema URL'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === `quick-${snippetTab}` ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>Copy</span>
+                </button>
+              </div>
+              {snippetTab === 'chatgpt-url' && (
+                <p className="text-[11px] text-slate-400">
+                  {revealedToken
+                    ? 'Ready to paste into ChatGPT with Authentication set to "No authentication". Keep this URL private.'
+                    : 'Generate an access key on the left to fill in the URL automatically.'}
+                </p>
+              )}
             </div>
           )}
 
