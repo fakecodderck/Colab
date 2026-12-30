@@ -705,6 +705,7 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
             Also exposes read-only resources:{' '}
             <code className="font-mono text-slate-400">colabcontrol://status</code>,{' '}
             <code className="font-mono text-slate-400">runtimes</code>,{' '}
+            <code className="font-mono text-slate-400">notebooks</code>,{' '}
             <code className="font-mono text-slate-400">runs</code>, and{' '}
             <code className="font-mono text-slate-400">logs</code>.
           </p>
@@ -717,7 +718,9 @@ Legacy plugin manifest: ${originUrl}/.well-known/ai-plugin.json`,
           <div>
             <h2 className="text-sm font-semibold text-slate-100">Exposed MCP Tools & Permissions</h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              Disable individual tools globally or restrict agents using scoped access keys.
+              Disable individual tools globally or restrict agents using scoped access keys. Drive
+              notebooks are available while Google Drive is connected; agents only see env key names,
+              never plaintext secrets.
             </p>
           </div>
           <span className="font-mono text-xs text-slate-400 tabular-nums">

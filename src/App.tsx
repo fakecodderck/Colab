@@ -54,6 +54,7 @@ import {
   stopNotebookExecution,
   stopRuntime,
   syncColabSessions,
+  syncMcpWorkspaceState,
   updateMcpConfig,
 } from './lib/colabApi';
 import {
@@ -204,6 +205,47 @@ export default function App() {
   useEffect(() => {
     saveRunHistory(runHistory);
   }, [runHistory]);
+
+  // Sync env vars (kept strictly in server memory, never returned/logged), run configs, and
+  // imported GitHub notebooks so MCP agents and ChatGPT can inspect and run them.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const globalMap: Record<string, string> = {};
+      for (const entry of globalEnvs) {
+        const k = entry.key.trim();
+        if (k) globalMap[k] = entry.value;
+      }
+      const nbEnvMap: Record<string, Record<string, string>> = {};
+      for (const [nbId, entries] of Object.entries(notebookEnvs)) {
+        const map: Record<string, string> = {};
+        for (const entry of entries) {
+          const k = entry.key.trim();
+          if (k) map[k] = entry.value;
+        }
+        if (Object.keys(map).length > 0) {
+          nbEnvMap[nbId] = map;
+        }
+      }
+      syncMcpWorkspaceState({
+        globalEnvs: globalMap,
+        notebookEnvs: nbEnvMap,
+        notebookConfigs,
+        githubNotebooks: githubNotebooks.map((nb) => ({
+          id: nb.id,
+          name: nb.name,
+          githubUrl: nb.githubUrl,
+          cellCount: nb.cellCount,
+          sizeBytes: nb.sizeBytes,
+          modifiedTime: nb.modifiedTime,
+          webViewLink: nb.webViewLink,
+          codeCells: nb.codeCells,
+        })),
+      }).catch(() => {
+        // Ignore silent background sync errors when server is restarting
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [globalEnvs, notebookEnvs, notebookConfigs, githubNotebooks]);
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
     const id = Date.now();

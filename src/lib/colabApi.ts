@@ -225,6 +225,45 @@ export function clearMcpActivity(): Promise<McpStatusPayload> {
   return apiRequest<McpStatusPayload>('/api/mcp/activity', { method: 'DELETE' });
 }
 
+export interface McpWorkspaceSyncPayload {
+  globalEnvs: Record<string, string>;
+  notebookEnvs: Record<string, Record<string, string>>;
+  notebookConfigs: Record<
+    string,
+    {
+      inheritGlobalEnv: boolean;
+      mountDrive: boolean;
+      packages: string[];
+      preferredRuntime?: string;
+    }
+  >;
+  githubNotebooks: Array<{
+    id: string;
+    name: string;
+    githubUrl?: string;
+    cellCount?: number;
+    sizeBytes: number;
+    modifiedTime: string;
+    webViewLink: string;
+    codeCells?: string[];
+  }>;
+}
+
+export function syncMcpWorkspaceState(
+  payload: McpWorkspaceSyncPayload
+): Promise<{
+  ok: boolean;
+  globalEnvKeys: string[];
+  notebookEnvKeys: Record<string, string[]>;
+  syncedGithubCount: number;
+  driveConnected: boolean;
+}> {
+  return apiRequest('/api/mcp/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
