@@ -273,6 +273,8 @@ const bridgeInfo: BridgeInfo = {
 
 const MAX_RUN_HISTORY = 100;
 const runtimes = new Map<string, RuntimeSession>();
+const syncedRuntimeEnvs = new Map<string, Record<string, string>>();
+const syncedRuntimeConfigs = new Map<string, { inheritGlobalEnv: boolean }>();
 const telemetryHistory = new Map<string, TelemetryPoint[]>();
 const runs = new Map<string, NotebookRunState>();
 const runHistory: RunHistoryEntry[] = [];
@@ -1835,6 +1837,8 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     }
 
     runtimes.delete(session.id);
+    syncedRuntimeEnvs.delete(session.id);
+    syncedRuntimeConfigs.delete(session.id);
     telemetryHistory.delete(session.id);
     broadcastEvent('runtime_deleted', { id: session.id });
     appendLog('warning', `Disconnected and deleted runtime "${session.name}".`, {
@@ -3347,13 +3351,283 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     return { inheritGlobalEnv: true, mountDrive: false, packages: [] };
   }
 
+  function toJupyterSourceLines(text: string): string[] {
+    if (!text) return [];
+    const normalized = text.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    return lines.map((line, i) => (i < lines.length - 1 ? `${line}\n` : line));
+  }
+
+  interface NormalizedNotebookCell {
+    cell_type: 'code' | 'markdown';
+    source: string;
+  }
+
+  const MAX_DRIVE_NB_CELLS = 200;
+  const MAX_DRIVE_NB_BYTES = 2 * 1024 * 1024;
+
+  function normalizeNotebookCellsInput(
+    rawCells: unknown,
+    rawCode: unknown,
+    defaultEmptyCell = true
+  ): NormalizedNotebookCell[] {
+    const out: NormalizedNotebookCell[] = [];
+    if (Array.isArray(rawCells)) {
+      if (rawCells.length > MAX_DRIVE_NB_CELLS) {
+        throw new Error(`Maximum of ${MAX_DRIVE_NB_CELLS} cells allowed per notebook.`);
+      }
+      for (const item of rawCells) {
+        if (typeof item === 'string') {
+          out.push({ cell_type: 'code', source: item });
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          const cellType = rec.cell_type === 'markdown' ? 'markdown' : 'code';
+          const source =
+            typeof rec.source === 'string'
+              ? rec.source
+              : Array.isArray(rec.source)
+                ? rec.source.filter((s): s is string => typeof s === 'string').join('')
+                : '';
+          out.push({ cell_type: cellType, source });
+        } else {
+          throw new Error('Each cell must be a code string or { cell_type, source } object.');
+        }
+      }
+    } else if (rawCells !== undefined && rawCells !== null) {
+      throw new Error('cells must be an array of code strings or { cell_type, source } objects.');
+    } else if (typeof rawCode === 'string') {
+      out.push({ cell_type: 'code', source: rawCode });
+    }
+    if (out.length === 0 && defaultEmptyCell) {
+      out.push({ cell_type: 'code', source: '' });
+    }
+    const approxBytes = out.reduce((sum, c) => sum + Buffer.byteLength(c.source, 'utf8'), 0);
+    if (approxBytes > MAX_DRIVE_NB_BYTES) {
+      throw new Error('Notebook content exceeds the 2 MB size limit.');
+    }
+    return out;
+  }
+
+  function buildIpynbJson(cells: NormalizedNotebookCell[]): string {
+    const payload = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {
+        kernelspec: {
+          display_name: 'Python 3',
+          language: 'python',
+          name: 'python3',
+        },
+        language_info: {
+          name: 'python',
+          file_extension: '.py',
+          mimetype: 'text/x-python',
+        },
+      },
+      cells: cells.map((cell, idx) => ({
+        cell_type: cell.cell_type,
+        id: `cc-cell-${idx + 1}-${crypto.randomBytes(3).toString('hex')}`,
+        metadata: {},
+        ...(cell.cell_type === 'code' ? { execution_count: null, outputs: [] } : {}),
+        source: toJupyterSourceLines(cell.source),
+      })),
+    };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  function sanitizeDriveNotebookName(rawName: string): string {
+    const cleaned = rawName
+      .trim()
+      .replace(/[\\/]+/g, '_')
+      .replace(/[\u0000-\u001f\u007f]+/g, '')
+      .slice(0, 120);
+    if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned === '.ipynb') {
+      throw new Error('Provide a valid notebook filename (e.g. "analysis.ipynb").');
+    }
+    return cleaned.toLowerCase().endsWith('.ipynb') ? cleaned : `${cleaned}.ipynb`;
+  }
+
+  async function saveNotebookToDriveWithSession(
+    session: { sid: string; token: string },
+    opts: { fileName: string; rawJson: string; overwriteFileId?: string }
+  ): Promise<DriveNotebookSummary> {
+    const safeName = sanitizeDriveNotebookName(opts.fileName);
+    if (opts.overwriteFileId) {
+      if (!DRIVE_FILE_ID_REGEX.test(opts.overwriteFileId)) {
+        throw new Error('Invalid Google Drive file ID.');
+      }
+      const updateRes = await fetch(
+        `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(opts.overwriteFileId)}?uploadType=media&fields=id,name,modifiedTime,size`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${session.token}`,
+            'Content-Type': 'application/x-ipynb+json',
+          },
+          body: opts.rawJson,
+        }
+      );
+      if (updateRes.status === 401) {
+        driveSessions.delete(session.sid);
+        throw new Error('Google Drive session expired. Reconnect Google Drive in ColabControl.');
+      }
+      if (!updateRes.ok) {
+        throw new Error(await parseGoogleDriveError(updateRes));
+      }
+      const updated = (await updateRes.json()) as {
+        id: string;
+        name: string;
+        modifiedTime?: string;
+        size?: string;
+      };
+      return {
+        id: updated.id,
+        name: updated.name,
+        source: 'drive',
+        modifiedTime: updated.modifiedTime || new Date().toISOString(),
+        sizeBytes: Number(updated.size ?? Buffer.byteLength(opts.rawJson, 'utf8')),
+        webViewLink: `https://colab.research.google.com/drive/${encodeURIComponent(updated.id)}`,
+      };
+    }
+
+    // Find or create "Colab Notebooks" folder
+    let folderId: string | null = null;
+    const folderQuery = encodeURIComponent(
+      "name = 'Colab Notebooks' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    );
+    const searchRes = await fetch(
+      `${DRIVE_API}/files?q=${folderQuery}&fields=files(id)&pageSize=1`,
+      { headers: { Authorization: `Bearer ${session.token}` } }
+    );
+    if (searchRes.status === 401) {
+      driveSessions.delete(session.sid);
+      throw new Error('Google Drive session expired. Reconnect Google Drive in ColabControl.');
+    }
+    if (searchRes.ok) {
+      const found = (await searchRes.json()) as { files?: Array<{ id: string }> };
+      folderId = found.files?.[0]?.id ?? null;
+    }
+    if (!folderId) {
+      const createFolderRes = await fetch(`${DRIVE_API}/files?fields=id`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'Colab Notebooks',
+          mimeType: 'application/vnd.google-apps.folder',
+        }),
+      });
+      if (createFolderRes.status === 401) {
+        driveSessions.delete(session.sid);
+        throw new Error('Google Drive session expired. Reconnect Google Drive in ColabControl.');
+      }
+      if (!createFolderRes.ok) {
+        throw new Error(await parseGoogleDriveError(createFolderRes));
+      }
+      const createdFolder = (await createFolderRes.json()) as { id: string };
+      folderId = createdFolder.id;
+    }
+
+    const boundary = `colabcontrol_${crypto.randomBytes(8).toString('hex')}`;
+    const metadata = {
+      name: safeName,
+      mimeType: 'application/x-ipynb+json',
+      parents: [folderId],
+    };
+    const multipartBody = [
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      JSON.stringify(metadata),
+      `--${boundary}`,
+      'Content-Type: application/x-ipynb+json',
+      '',
+      opts.rawJson,
+      `--${boundary}--`,
+    ].join('\r\n');
+
+    const uploadRes = await fetch(
+      `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,modifiedTime,size`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+      }
+    );
+    if (uploadRes.status === 401) {
+      driveSessions.delete(session.sid);
+      throw new Error('Google Drive session expired. Reconnect Google Drive in ColabControl.');
+    }
+    if (!uploadRes.ok) {
+      throw new Error(await parseGoogleDriveError(uploadRes));
+    }
+    const created = (await uploadRes.json()) as {
+      id: string;
+      name: string;
+      modifiedTime?: string;
+      size?: string;
+    };
+    return {
+      id: created.id,
+      name: created.name,
+      source: 'drive',
+      modifiedTime: created.modifiedTime || new Date().toISOString(),
+      sizeBytes: Number(created.size ?? Buffer.byteLength(opts.rawJson, 'utf8')),
+      webViewLink: `https://colab.research.google.com/drive/${encodeURIComponent(created.id)}`,
+    };
+  }
+
+  async function fetchDriveNotebookAllCells(
+    session: { sid: string; token: string },
+    fileId: string
+  ): Promise<NormalizedNotebookCell[]> {
+    if (!DRIVE_FILE_ID_REGEX.test(fileId)) {
+      throw new Error('Invalid Google Drive file ID.');
+    }
+    const driveRes = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+    if (driveRes.status === 401) {
+      driveSessions.delete(session.sid);
+      throw new Error('Google Drive session expired. Reconnect Google Drive in ColabControl.');
+    }
+    if (!driveRes.ok) {
+      throw new Error(await parseGoogleDriveError(driveRes));
+    }
+    const text = await driveRes.text();
+    let parsed: { cells?: Array<{ cell_type?: string; source?: string | string[] }> };
+    try {
+      parsed = JSON.parse(text) as {
+        cells?: Array<{ cell_type?: string; source?: string | string[] }>;
+      };
+    } catch {
+      throw new Error('Unable to parse notebook JSON from Google Drive.');
+    }
+    const rawCells = Array.isArray(parsed?.cells) ? parsed.cells : [];
+    const out: NormalizedNotebookCell[] = [];
+    for (const cell of rawCells) {
+      const cellType = cell.cell_type === 'markdown' ? 'markdown' : 'code';
+      if (cell.cell_type !== 'code' && cell.cell_type !== 'markdown') continue;
+      const src = Array.isArray(cell.source) ? cell.source.join('') : String(cell.source ?? '');
+      out.push({ cell_type: cellType, source: src });
+    }
+    return out;
+  }
+
   function resolveEffectiveNotebookEnv(
     notebookId?: string,
     overrideEnv?: Record<string, string>,
-    inheritGlobalOverride?: boolean
+    inheritGlobalOverride?: boolean,
+    runtimeId?: string
   ): {
     env: Record<string, string>;
     globalKeys: string[];
+    runtimeKeys: string[];
     notebookKeys: string[];
     overrideKeys: string[];
     effectiveKeys: string[];
@@ -3362,11 +3636,21 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     const config = notebookId
       ? getNotebookConfigOrDefault(notebookId)
       : { inheritGlobalEnv: true, mountDrive: false, packages: [] };
-    const shouldInherit = inheritGlobalOverride ?? config.inheritGlobalEnv;
+    const rtConfig = runtimeId ? syncedRuntimeConfigs.get(runtimeId) : undefined;
+    const shouldInherit =
+      inheritGlobalOverride ??
+      (config.inheritGlobalEnv && (rtConfig ? rtConfig.inheritGlobalEnv : true));
     const env: Record<string, string> = {};
     const globalKeys = Array.from(syncedGlobalEnvs.keys());
     if (shouldInherit) {
       for (const [k, v] of syncedGlobalEnvs.entries()) {
+        env[k] = v;
+      }
+    }
+    const rtMap = runtimeId ? syncedRuntimeEnvs.get(runtimeId) : undefined;
+    const runtimeKeys = rtMap ? Object.keys(rtMap) : [];
+    if (rtMap) {
+      for (const [k, v] of Object.entries(rtMap)) {
         env[k] = v;
       }
     }
@@ -3386,6 +3670,7 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     return {
       env,
       globalKeys,
+      runtimeKeys,
       notebookKeys,
       overrideKeys,
       effectiveKeys: Object.keys(env),
@@ -3877,17 +4162,23 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       scope: 'read',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       handler: async () => ({
-        runtimes: Array.from(runtimes.values()).map((rt) => ({
-          id: rt.id,
-          name: rt.name,
-          accelerator: rt.accelerator,
-          status: rt.status,
-          startedAt: rt.startedAt,
-          activeNotebookId: rt.activeNotebookId,
-          activeNotebookName: rt.activeNotebookName,
-          specs: rt.specs,
-          latestTelemetry: rt.latestTelemetry,
-        })),
+        runtimes: Array.from(runtimes.values()).map((rt) => {
+          const rtEnvKeys = Object.keys(syncedRuntimeEnvs.get(rt.id) ?? {});
+          const rtCfg = syncedRuntimeConfigs.get(rt.id);
+          return {
+            id: rt.id,
+            name: rt.name,
+            accelerator: rt.accelerator,
+            status: rt.status,
+            startedAt: rt.startedAt,
+            activeNotebookId: rt.activeNotebookId,
+            activeNotebookName: rt.activeNotebookName,
+            specs: rt.specs,
+            latestTelemetry: rt.latestTelemetry,
+            envKeys: rtEnvKeys,
+            inheritGlobalEnv: rtCfg ? rtCfg.inheritGlobalEnv : true,
+          };
+        }),
       }),
     },
     {
@@ -4070,7 +4361,8 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
     },
     {
       name: 'create_runtime',
-      description: 'Provision a new Google Colab runtime session (CPU, T4, L4, A100, H100, TPU_V5E1, or TPU_V6E1).',
+      description:
+        'Provision a new Google Colab runtime session (CPU, T4, L4, A100, H100, TPU_V5E1, or TPU_V6E1) and optionally attach runtime-scoped environment variables that are automatically injected on every run against this runtime (values are never logged or echoed back).',
       scope: 'runtime',
       inputSchema: {
         type: 'object',
@@ -4083,6 +4375,16 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             type: 'string',
             enum: Object.keys(ACCELERATOR_SPECS),
             description: 'Compute accelerator (default: CPU).',
+          },
+          env: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description:
+              'Optional runtime-scoped environment variables to inject into all runs on this runtime (never returned or logged).',
+          },
+          inheritGlobalEnv: {
+            type: 'boolean',
+            description: 'Whether runs on this runtime inherit global env vars (default: true).',
           },
         },
         required: ['name'],
@@ -4101,8 +4403,103 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         if (runtimes.has(`cli-${rawName}`)) {
           throw new Error(`Runtime "${rawName}" already exists.`);
         }
+        const validatedEnv = validateEnvMap(args.env);
+        const inheritGlobalEnv =
+          typeof args.inheritGlobalEnv === 'boolean' ? args.inheritGlobalEnv : true;
+
         const session = await provisionColabRuntime(rawName, accRaw as AcceleratorType);
-        return session;
+        const envKeys = Object.keys(validatedEnv);
+        if (envKeys.length > 0) {
+          syncedRuntimeEnvs.set(session.id, validatedEnv);
+          appendLog(
+            'info',
+            `MCP attached ${envKeys.length} runtime env var(s) to ${session.name}: ${envKeys.join(', ')}`,
+            { runtimeId: session.id, runtimeName: session.name }
+          );
+        }
+        syncedRuntimeConfigs.set(session.id, { inheritGlobalEnv });
+        const resolved = resolveEffectiveNotebookEnv(undefined, undefined, undefined, session.id);
+        return {
+          ...session,
+          envKeys,
+          effectiveEnvKeys: resolved.effectiveKeys,
+          inheritGlobalEnv,
+        };
+      },
+    },
+    {
+      name: 'set_runtime_env',
+      description:
+        'Add, update, or remove runtime-scoped environment variables on an active Colab runtime. Every run executed on this runtime automatically inherits them. Secret values are never logged or returned.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runtime: { type: 'string', description: 'Runtime ID or session name.' },
+          env: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Key-value map of environment variables to add or overwrite on this runtime.',
+          },
+          removeKeys: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Runtime env var key names to remove.',
+          },
+          inheritGlobalEnv: {
+            type: 'boolean',
+            description: 'Whether runs on this runtime inherit global env vars.',
+          },
+        },
+        required: ['runtime'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const session = findActiveRuntime(typeof args.runtime === 'string' ? args.runtime : '');
+        if (!session) throw new Error('Active runtime not found.');
+        const updates = validateEnvMap(args.env);
+        const removeKeys = validateRemoveKeys(args.removeKeys);
+
+        const nextEnv: Record<string, string> = { ...(syncedRuntimeEnvs.get(session.id) ?? {}) };
+        for (const k of removeKeys) {
+          delete nextEnv[k];
+        }
+        for (const [k, v] of Object.entries(updates)) {
+          nextEnv[k] = v;
+        }
+        if (Object.keys(nextEnv).length > MAX_ENV_VARS) {
+          throw new Error(`Maximum of ${MAX_ENV_VARS} environment variables allowed per runtime.`);
+        }
+        if (Object.keys(nextEnv).length > 0) {
+          syncedRuntimeEnvs.set(session.id, nextEnv);
+        } else {
+          syncedRuntimeEnvs.delete(session.id);
+        }
+
+        const prevCfg = syncedRuntimeConfigs.get(session.id) ?? { inheritGlobalEnv: true };
+        const inheritGlobalEnv =
+          typeof args.inheritGlobalEnv === 'boolean'
+            ? args.inheritGlobalEnv
+            : prevCfg.inheritGlobalEnv;
+        syncedRuntimeConfigs.set(session.id, { inheritGlobalEnv });
+
+        const updatedKeys = Object.keys(updates);
+        appendLog(
+          'info',
+          `MCP updated runtime env for ${session.name} (set: ${updatedKeys.length ? updatedKeys.join(', ') : 'none'}, removed: ${removeKeys.length})`,
+          { runtimeId: session.id, runtimeName: session.name }
+        );
+        const resolved = resolveEffectiveNotebookEnv(undefined, undefined, undefined, session.id);
+        return {
+          ok: true,
+          runtimeId: session.id,
+          runtimeName: session.name,
+          updatedKeys,
+          removedKeys: removeKeys,
+          envKeys: resolved.runtimeKeys,
+          effectiveEnvKeys: resolved.effectiveKeys,
+          inheritGlobalEnv,
+        };
       },
     },
     {
@@ -4485,6 +4882,306 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
       },
     },
     {
+      name: 'create_drive_notebook',
+      description:
+        'Create a new .ipynb notebook directly in Google Drive (Colab Notebooks folder) with code/markdown cells and optional per-notebook environment variables and run config. Secret env values are never returned or logged.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description: 'Notebook filename (e.g. "train_model.ipynb"; .ipynb appended if omitted).',
+          },
+          cells: {
+            type: 'array',
+            description:
+              'Ordered list of cells: either Python code strings or objects with { cell_type: "code" | "markdown", source: string }.',
+            items: {
+              anyOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    cell_type: { type: 'string', enum: ['code', 'markdown'] },
+                    source: { type: 'string' },
+                  },
+                  required: ['source'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+          code: {
+            type: 'string',
+            description: 'Shortcut to create a notebook with a single Python code cell (ignored if cells is provided).',
+          },
+          env: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional per-notebook environment variables to save immediately (never echoed back).',
+          },
+          inheritGlobalEnv: {
+            type: 'boolean',
+            description: 'Whether this notebook inherits global env vars (default: true).',
+          },
+          mountDrive: {
+            type: 'boolean',
+            description: 'Whether to mount Google Drive when running this notebook (default: false).',
+          },
+          packages: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional pip packages to install before running.',
+          },
+          preferredRuntime: {
+            type: 'string',
+            description: 'Optional preferred runtime ID or session name.',
+          },
+          overwrite: {
+            type: 'boolean',
+            description: 'If true and a notebook with the same name already exists in Drive, overwrite it.',
+          },
+        },
+        required: ['name'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const driveSession = resolveLatestDriveSession();
+        if (!driveSession) {
+          throw new Error(
+            'Google Drive is not connected. Sign in to Google Drive in the ColabControl dashboard first.'
+          );
+        }
+        const rawName = typeof args.name === 'string' ? args.name : '';
+        const safeName = sanitizeDriveNotebookName(rawName);
+        const cells = normalizeNotebookCellsInput(args.cells, args.code, true);
+        const rawJson = buildIpynbJson(cells);
+        const initialEnv = validateEnvMap(args.env);
+        const packages = args.packages !== undefined ? validatePackageList(args.packages) : [];
+        const overwrite = args.overwrite === true;
+
+        let overwriteFileId: string | undefined;
+        if (overwrite) {
+          const existingList = await fetchDriveNotebooksList(driveSession);
+          const match = existingList.find((n) => n.name.toLowerCase() === safeName.toLowerCase());
+          if (match) overwriteFileId = match.id;
+        }
+
+        const saved = await saveNotebookToDriveWithSession(driveSession, {
+          fileName: safeName,
+          rawJson,
+          overwriteFileId,
+        });
+
+        const envKeys = Object.keys(initialEnv);
+        if (envKeys.length > 0) {
+          syncedNotebookEnvs.set(saved.id, initialEnv);
+        }
+        if (
+          typeof args.inheritGlobalEnv === 'boolean' ||
+          typeof args.mountDrive === 'boolean' ||
+          args.packages !== undefined ||
+          typeof args.preferredRuntime === 'string'
+        ) {
+          syncedNotebookConfigs.set(saved.id, {
+            inheritGlobalEnv: args.inheritGlobalEnv !== false,
+            mountDrive: args.mountDrive === true,
+            packages,
+            preferredRuntime:
+              typeof args.preferredRuntime === 'string' && args.preferredRuntime.trim()
+                ? args.preferredRuntime.trim()
+                : undefined,
+          });
+        }
+
+        appendLog(
+          'info',
+          `MCP ${overwriteFileId ? 'updated' : 'created'} Drive notebook "${saved.name}" (${cells.length} cell(s)${envKeys.length ? `, env keys: ${envKeys.join(', ')}` : ''})`,
+          { notebookId: saved.id, notebookName: saved.name }
+        );
+
+        const codeCellCount = cells.filter((c) => c.cell_type === 'code').length;
+        const envInfo = buildNotebookEnvKeysOnly(saved.id);
+        return {
+          ok: true,
+          id: saved.id,
+          name: saved.name,
+          source: 'drive',
+          webViewLink: saved.webViewLink,
+          modifiedTime: saved.modifiedTime,
+          sizeBytes: saved.sizeBytes,
+          overwritten: Boolean(overwriteFileId),
+          totalCellCount: cells.length,
+          codeCellCount,
+          envKeys: envInfo.notebookEnvKeys,
+          effectiveEnvKeys: envInfo.effectiveEnvKeys,
+          config: {
+            inheritGlobalEnv: envInfo.inheritGlobalEnv,
+            mountDrive: envInfo.mountDrive,
+            packages: envInfo.packages,
+            preferredRuntime: envInfo.preferredRuntime,
+          },
+        };
+      },
+    },
+    {
+      name: 'update_drive_notebook',
+      description:
+        'Update an existing Google Drive notebook by appending or replacing code/markdown cells, and optionally update its env vars and run config.',
+      scope: 'execute',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Google Drive file ID.' },
+          name: { type: 'string', description: 'Google Drive notebook filename (or partial match).' },
+          mode: {
+            type: 'string',
+            enum: ['append', 'replace'],
+            description: 'append (default) adds new cells at the end; replace overwrites all cells.',
+          },
+          cells: {
+            type: 'array',
+            description:
+              'Cells to append or replace with: Python code strings or { cell_type: "code" | "markdown", source: string }.',
+            items: {
+              anyOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    cell_type: { type: 'string', enum: ['code', 'markdown'] },
+                    source: { type: 'string' },
+                  },
+                  required: ['source'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+          code: {
+            type: 'string',
+            description: 'Shortcut for a single Python code cell (ignored if cells is provided).',
+          },
+          env: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional env vars to merge into this notebook (never echoed back).',
+          },
+          removeKeys: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional env var key names to remove from this notebook.',
+          },
+          inheritGlobalEnv: { type: 'boolean' },
+          mountDrive: { type: 'boolean' },
+          packages: { type: 'array', items: { type: 'string' } },
+          preferredRuntime: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const driveSession = resolveLatestDriveSession();
+        if (!driveSession) {
+          throw new Error(
+            'Google Drive is not connected. Sign in to Google Drive in the ColabControl dashboard first.'
+          );
+        }
+        const resolved = await resolveNotebookIdForEnv(args);
+        if (!DRIVE_FILE_ID_REGEX.test(resolved.notebookId)) {
+          throw new Error('Only Google Drive notebooks can be updated with update_drive_notebook.');
+        }
+
+        const mode = args.mode === 'replace' ? 'replace' : 'append';
+        const incomingCells = normalizeNotebookCellsInput(args.cells, args.code, false);
+        const existingCells =
+          mode === 'append' ? await fetchDriveNotebookAllCells(driveSession, resolved.notebookId) : [];
+        const finalCells =
+          mode === 'append' ? [...existingCells, ...incomingCells] : incomingCells;
+        if (finalCells.length === 0) {
+          throw new Error('Provide at least one cell or code snippet to update the notebook.');
+        }
+        if (finalCells.length > MAX_DRIVE_NB_CELLS) {
+          throw new Error(`Notebook would exceed the ${MAX_DRIVE_NB_CELLS} cell limit.`);
+        }
+
+        const rawJson = buildIpynbJson(finalCells);
+        const saved = await saveNotebookToDriveWithSession(driveSession, {
+          fileName: resolved.notebookName ?? `${resolved.notebookId}.ipynb`,
+          rawJson,
+          overwriteFileId: resolved.notebookId,
+        });
+
+        // Apply optional env & config updates in the same call
+        const updates = validateEnvMap(args.env);
+        const removeKeys = validateRemoveKeys(args.removeKeys);
+        if (Object.keys(updates).length > 0 || removeKeys.length > 0) {
+          const nextEnv: Record<string, string> = { ...(syncedNotebookEnvs.get(saved.id) ?? {}) };
+          for (const k of removeKeys) delete nextEnv[k];
+          for (const [k, v] of Object.entries(updates)) nextEnv[k] = v;
+          if (Object.keys(nextEnv).length > MAX_ENV_VARS) {
+            throw new Error(`Maximum of ${MAX_ENV_VARS} environment variables allowed per notebook.`);
+          }
+          if (Object.keys(nextEnv).length > 0) {
+            syncedNotebookEnvs.set(saved.id, nextEnv);
+          } else {
+            syncedNotebookEnvs.delete(saved.id);
+          }
+        }
+
+        const cfg = getNotebookConfigOrDefault(saved.id);
+        let cfgChanged = false;
+        if (typeof args.inheritGlobalEnv === 'boolean') {
+          cfg.inheritGlobalEnv = args.inheritGlobalEnv;
+          cfgChanged = true;
+        }
+        if (typeof args.mountDrive === 'boolean') {
+          cfg.mountDrive = args.mountDrive;
+          cfgChanged = true;
+        }
+        if (args.packages !== undefined) {
+          cfg.packages = validatePackageList(args.packages);
+          cfgChanged = true;
+        }
+        if (typeof args.preferredRuntime === 'string') {
+          cfg.preferredRuntime = args.preferredRuntime.trim() || undefined;
+          cfgChanged = true;
+        }
+        if (cfgChanged) {
+          syncedNotebookConfigs.set(saved.id, cfg);
+        }
+
+        appendLog(
+          'info',
+          `MCP updated Drive notebook "${saved.name}" (${mode}: ${incomingCells.length} cell(s), total: ${finalCells.length})`,
+          { notebookId: saved.id, notebookName: saved.name }
+        );
+
+        const codeCellCount = finalCells.filter((c) => c.cell_type === 'code').length;
+        const envInfo = buildNotebookEnvKeysOnly(saved.id);
+        return {
+          ok: true,
+          id: saved.id,
+          name: saved.name,
+          source: 'drive',
+          mode,
+          webViewLink: saved.webViewLink,
+          modifiedTime: saved.modifiedTime,
+          sizeBytes: saved.sizeBytes,
+          totalCellCount: finalCells.length,
+          codeCellCount,
+          envKeys: envInfo.notebookEnvKeys,
+          effectiveEnvKeys: envInfo.effectiveEnvKeys,
+          config: {
+            inheritGlobalEnv: envInfo.inheritGlobalEnv,
+            mountDrive: envInfo.mountDrive,
+            packages: envInfo.packages,
+            preferredRuntime: envInfo.preferredRuntime,
+          },
+        };
+      },
+    },
+    {
       name: 'run_drive_notebook',
       description:
         'Fetch a Google Drive notebook (by notebookId or name), automatically inject its configured global + notebook environment variables (via os.environ and google.colab.userdata.get), and execute all cells or a single 1-indexed cellIndex on a Colab runtime.',
@@ -4534,10 +5231,16 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         }
 
         const overrideEnv = validateEnvMap(args.env);
-        const resolvedEnv = resolveEffectiveNotebookEnv(target.id, overrideEnv);
+        const nbCfg = getNotebookConfigOrDefault(target.id);
         const session = resolveRuntimeForExecution(
           typeof args.runtime === 'string' ? args.runtime : undefined,
-          resolvedEnv.config.preferredRuntime
+          nbCfg.preferredRuntime
+        );
+        const resolvedEnv = resolveEffectiveNotebookEnv(
+          target.id,
+          overrideEnv,
+          undefined,
+          session.id
         );
 
         let singleCellIndex: number | null = null;
@@ -4709,10 +5412,16 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
         }
 
         const overrideEnv = validateEnvMap(args.env);
-        const resolvedEnv = resolveEffectiveNotebookEnv(target.id, overrideEnv);
+        const nbCfg = getNotebookConfigOrDefault(target.id);
         const session = resolveRuntimeForExecution(
           typeof args.runtime === 'string' ? args.runtime : undefined,
-          resolvedEnv.config.preferredRuntime
+          nbCfg.preferredRuntime
+        );
+        const resolvedEnv = resolveEffectiveNotebookEnv(
+          target.id,
+          overrideEnv,
+          undefined,
+          session.id
         );
         const timeoutSeconds = Math.min(300, Math.max(5, Number(args.timeoutSeconds) || 90));
         const startedAt = new Date().toISOString();
@@ -4837,7 +5546,12 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             ? args.notebookId.trim()
             : undefined;
         const overrideEnv = validateEnvMap(args.env);
-        const resolvedEnv = resolveEffectiveNotebookEnv(contextNotebookId, overrideEnv);
+        const resolvedEnv = resolveEffectiveNotebookEnv(
+          contextNotebookId,
+          overrideEnv,
+          undefined,
+          session.id
+        );
 
         const timeoutSeconds = Math.min(300, Math.max(5, Number(args.timeoutSeconds) || 60));
         const runNotebookId = `mcp-${crypto.randomBytes(6).toString('hex')}`;
@@ -4959,7 +5673,12 @@ print(json.dumps({"credentials": info, "accessToken": creds.token}))
             ? args.notebookId.trim()
             : matchedGh?.id;
         const overrideEnv = validateEnvMap(args.env);
-        const resolvedEnv = resolveEffectiveNotebookEnv(contextNotebookId, overrideEnv);
+        const resolvedEnv = resolveEffectiveNotebookEnv(
+          contextNotebookId,
+          overrideEnv,
+          undefined,
+          session.id
+        );
 
         const timeoutSeconds = Math.min(300, Math.max(10, Number(args.timeoutSeconds) || 120));
         const notebookId = contextNotebookId ?? `mcp-nb-${crypto.randomBytes(6).toString('hex')}`;
